@@ -9,6 +9,8 @@
 | 了解流程，或導入到自己的專案 | [說明書](handbook.md) |
 | 看填好的設定頁長什麼樣子 | [範例](projects/example.md) |
 | 為新專案填設定頁 | [空白範本](projects/template.md) |
+| 裝上律法檢查與簽章 | [harness-core](harness-core/README.md) |
+| 準備簽章的金鑰，或核准一次修法 | [核准者指引](harness-core/APPROVING.md) |
 | 取裁決編號、推送前檢查 | [`tools/ruling_id.py`](tools/ruling_id.py) |
 
 ## 裁決編號工具
@@ -26,9 +28,16 @@ python tools/ruling_id.py check --repo <專案的目錄> --base origin/<目標�
 
 ## 還沒放進來的
 
-- 律法檢查與簽章工具 `harness-core`，現在還在各專案裡。
+- 規格格式的完整說明，`spec_lint.py` 需要它。
+- GitLab CI 的範本。
 - 給 AI 用的 skill。
 
 ## 修改
 
-開 PR。測試：`python -m unittest discover -s tools/tests`
+開 PR。測試：
+
+```
+pip install pyyaml
+python -m unittest discover -s harness-core/tests
+python -m unittest discover -s tools/tests
+```

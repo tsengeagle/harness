@@ -1,0 +1,6 @@
+# 律法清冊。實際的專案還要把 CI 設定、harness-core/、測試的執行器列進來。
+@decision-log law/decision-log.md
+@amendments law/amendments/
+
+law/      ruling
+specs/    spec

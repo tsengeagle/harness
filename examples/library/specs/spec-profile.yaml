@@ -1,0 +1,28 @@
+# 規格格式裡屬於這個專案的部分
+kind: spec-profile
+profile_version: 2
+
+actor_fields:
+  user: str
+  roles: str_list
+usecase_actor_fields:
+  roles: str_list
+
+error_categories: [denied, not_found, conflict]
+
+guard_order:
+  text: 角色 → 載入 → 規則
+  source:
+    - { decision: D-001 }
+
+clock_start: "2026-01-05T09:00:00+08:00"
+local_time_zone: Asia/Taipei
+
+role_claims:
+  READER: reader
+  LIBRARIAN: librarian
+
+# 選填的檢查。新專案建議一開始就打開
+role_denied_code: ROLE_DENIED
+not_covered_kind_required: true
+output_values: required

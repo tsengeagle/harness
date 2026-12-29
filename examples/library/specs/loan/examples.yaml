@@ -1,0 +1,72 @@
+spec_version: 2
+kind: examples
+aggregate: Loan
+
+actors:
+  ann: { user: ann, roles: [READER] }
+  bob: { user: bob, roles: [READER] }
+  lib: { user: lib, roles: [LIBRARIAN] }
+
+fixtures:
+  borrowed_by_ann:
+    steps:
+      - { run: BorrowBook, as: ann, input: { bookId: book-1 }, save: { loan: loanId } }
+
+examples:
+  - name: borrow
+    basis: [LN-BOR-S1]
+    when: { run: BorrowBook, as: ann, input: { bookId: book-1 }, save: { loan: loanId } }
+    then: { result: SUCCESS }
+    observe:
+      - run: GetLoan
+        as: ann
+        input: { loanId: "${loan}" }
+        expect: { result: SUCCESS, output: { bookId: book-1, reader: ann, status: BORROWED } }
+
+  - name: borrow_taken_book
+    basis: [LN-BOR-01, LN-INV-01]
+    given: [{ use: borrowed_by_ann }]
+    when: { run: BorrowBook, as: bob, input: { bookId: book-1 } }
+    then: { result: REJECTED, code: BOOK_ALREADY_BORROWED }
+
+  - name: borrow_by_librarian
+    basis: [LN-GRD-01]
+    when: { run: BorrowBook, as: lib, input: { bookId: book-1 } }
+    then: { result: REJECTED, code: ROLE_DENIED }
+
+  - name: return
+    basis: [LN-TR-01]
+    given: [{ use: borrowed_by_ann }]
+    when: { run: ReturnBook, as: ann, input: { loanId: "${loan}" } }
+    then: { result: SUCCESS }
+    observe:
+      - run: GetLoan
+        as: lib
+        input: { loanId: "${loan}" }
+        expect: { result: SUCCESS, output: { status: RETURNED } }
+
+  - name: return_by_librarian
+    basis: [LN-GRD-01]
+    given: [{ use: borrowed_by_ann }]
+    when: { run: ReturnBook, as: lib, input: { loanId: "${loan}" } }
+    then: { result: REJECTED, code: ROLE_DENIED }
+
+  - name: return_by_someone_else
+    basis: [LN-RET-01]
+    given: [{ use: borrowed_by_ann }]
+    when: { run: ReturnBook, as: bob, input: { loanId: "${loan}" } }
+    then: { result: REJECTED, code: NOT_BORROWER }
+
+  - name: return_missing_loan
+    basis: [LN-GRD-02]
+    when: { run: ReturnBook, as: ann, input: { loanId: no-such-loan } }
+    then: { result: REJECTED, code: LOAN_NOT_FOUND }
+
+  - name: get_missing_loan
+    basis: [LN-GRD-02]
+    matrix:
+      columns: [who]
+      key: [who]
+      rows: [[ann], [lib]]
+    when: { run: GetLoan, as: "${who}", input: { loanId: no-such-loan } }
+    then: { result: REJECTED, code: LOAN_NOT_FOUND }

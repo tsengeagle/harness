@@ -21,7 +21,8 @@
 | `law_sign.py` | 核准的入口。給它 PR／MR 的編號，它做完同步、顯示全部差異（一次一頁，看完才能簽）、簽章、推上核准檔。只用 Python 標準函式庫與 git |
 | `law_approve.py` | 核准工具。核准者在自己的電腦上執行，對修法的內容雜湊簽章。`law_sign.py` 簽章時用的是它 |
 | `APPROVING.md` | 核准者指引：準備金鑰（實體金鑰與替代的做法）、登記公鑰、每次怎麼核准 |
-| `spec_lint.py` | 規格格式的檢查程式（格式見所在專案的 `specs/README.md`）。需要 PyYAML |
+| `spec_lint.py` | 規格格式的檢查程式。需要 PyYAML |
+| `SPEC-FORMAT.md` | 規格的格式：怎麼寫規則、範例與設定檔 |
 | `tests/` | 判決程式、核准工具、核准入口的測試 |
 | `ci/github/law-check.yml` | GitHub Actions 的 workflow 範本 |
 | `VERSION` | 版本號 |
@@ -53,15 +54,15 @@ GitLab CI 的範本尚未實作。
 
 ## 封閉的範例
 
-`spec-profile.yaml` 有 `closed_output_roles` 時，`spec_lint.py` 要求這些角色讀得到的每一支查詢都有封閉的範例（`only` 封閉輸出的最外層與第一層的物件欄位）。沒有寫這一項就不檢查。規則與限制見所在專案的 `specs/README.md`。
+`spec-profile.yaml` 有 `closed_output_roles` 時，`spec_lint.py` 要求這些角色讀得到的每一支查詢都有封閉的範例（`only` 封閉輸出的最外層與第一層的物件欄位）。沒有寫這一項就不檢查。規則與限制見 `SPEC-FORMAT.md`。
 
-範例斷言的 `output`、`only` 與步驟的 `save` 用到的第一層欄位，必須寫在那支 use case 的 `output.fields` 或 `output.variants`；`absent` 不檢查（D-133）。規則與限制見所在專案的 `specs/README.md`。
+範例斷言的 `output`、`only` 與步驟的 `save` 用到的第一層欄位，必須寫在那支 use case 的 `output.fields` 或 `output.variants`；`absent` 不檢查（D-133）。規則與限制見 `SPEC-FORMAT.md`。
 
-查詢有 `output.visible_to`、而目錄的 `http.yaml` 對這支查詢只有一種形狀時，角色看不到的第一層欄位在契約裡必須可以沒有值，否則要用 `variants` 寫出那個角色的形狀（D-147）。規則與限制見所在專案的 `specs/README.md`。
+查詢有 `output.visible_to`、而目錄的 `http.yaml` 對這支查詢只有一種形狀時，角色看不到的第一層欄位在契約裡必須可以沒有值，否則要用 `variants` 寫出那個角色的形狀（D-147）。規則與限制見 `SPEC-FORMAT.md`。
 
-目錄的 `http.yaml` 每個端點 `data` 第一層的欄位，要等於那支 use case 的輸出欄位表；名稱不同時端點寫 `output_names`，`data` 直接是陣列時寫 `output_from`（D-148）。規則與限制見所在專案的 `specs/README.md`。
+目錄的 `http.yaml` 每個端點 `data` 第一層的欄位，要等於那支 use case 的輸出欄位表；名稱不同時端點寫 `output_names`，`data` 直接是陣列時寫 `output_from`（D-148）。規則與限制見 `SPEC-FORMAT.md`。
 
-`spec-profile.yaml` 有 `role_denied_code` 時，每支查詢與命令（`kind: query`、`kind: command`）要有授權的範例（查詢 D-152，命令 D-156）：`guards` 裡錯誤代碼屬於 `denied` 分類的每一條，要有一個範例是這支 use case 被那個代碼拒絕；`actor.roles` 的每個角色，要有一個範例是只有那個角色的操作者成功執行。成功的情形到不了的 use case，在 `examples.yaml` 的 `not_covered` 用 `kind: unreachable` 的項目的 `usecases` 登記，就不要求成功的範例。沒有寫這一項就不檢查。規則與限制見所在專案的 `specs/README.md`。
+`spec-profile.yaml` 有 `role_denied_code` 時，每支查詢與命令（`kind: query`、`kind: command`）要有授權的範例（查詢 D-152，命令 D-156）：`guards` 裡錯誤代碼屬於 `denied` 分類的每一條，要有一個範例是這支 use case 被那個代碼拒絕；`actor.roles` 的每個角色，要有一個範例是只有那個角色的操作者成功執行。成功的情形到不了的 use case，在 `examples.yaml` 的 `not_covered` 用 `kind: unreachable` 的項目的 `usecases` 登記，就不要求成功的範例。沒有寫這一項就不檢查。規則與限制見 `SPEC-FORMAT.md`。
 
 `spec-profile.yaml` 有 `not_covered_kind_required: true` 時，擋下的 v2 目錄 `not_covered` 每一筆要有 `kind`（D-155）：`gap`（規則存在、範例驗不了）、`unreachable`（照規格的操作到不了）、`note`（說明，不能有 `rules`）。各類的筆數列在報告裡。寫了 `kind` 的項目不論有沒有這一項都檢查值。分類對不對不檢查。
 
@@ -230,7 +231,7 @@ python3 harness-core/law_check.py --base <合併的目標 commit> --head <要檢
 
 複製的做法收不到之後的修正，要自己比對 `VERSION` 更新。複製過去之後它就是那個專案的律法，更新也要修法。
 
-`spec_lint.py` 檢查的規格格式，完整說明還沒有整理進這個 repo。只用律法檢查與簽章時，不需要它。
+`spec_lint.py` 檢查的規格格式見 `SPEC-FORMAT.md`。只用律法檢查與簽章時，不需要它。
 
 ## CI 上的兩個要點
 

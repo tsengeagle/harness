@@ -1,0 +1,9 @@
+spec_version: 2
+kind: http-common
+base_path: /api
+envelope:
+  success: { data: $data, error: 'null' }
+  error: { data: 'null', error: { code: text, message: text } }
+status_by_category: { denied: 403, not_found: 404, conflict: 409 }
+transport_codes:
+  - { code: UNAUTHORIZED, status: 401 }

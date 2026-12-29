@@ -1,0 +1,20 @@
+spec_version: 2
+kind: aggregate
+name: Loan
+term: 借閱
+identity: { name: loanId, type: id, assigned_by: 系統 }
+
+attributes:
+  - { name: bookId, type: id, required: true, status: decided, source: [{ decision: D-001 }] }
+  - { name: reader, type: id, required: true, status: decided, source: [{ decision: D-001 }] }
+  - { name: status, type: enum LoanStatus, required: true, initial: BORROWED, status: decided, source: [{ decision: D-001 }] }
+
+enums:
+  - { name: LoanStatus, values: [BORROWED, RETURNED], status: decided, source: [{ decision: D-001 }] }
+
+transitions:
+  - { id: LN-TR-01, from: BORROWED, to: RETURNED, by: ReturnBook, status: decided, source: [{ decision: D-001 }] }
+terminal_states: [RETURNED]
+
+invariants:
+  - { id: LN-INV-01, text: 一本書同時最多一筆 BORROWED 的借閱, status: decided, source: [{ decision: D-001 }] }

@@ -1,0 +1,6 @@
+# 規格裡不得出現的實作詞彙。一行一個 Python 正規表示式，不分大小寫
+/api/
+\bHTTP\b
+\w+(?:Controller|Repository|Service|Entity|Dto)\b
+(?-i:\b(?:SELECT|INSERT|UPDATE|DELETE FROM)\s+\w+)
+資料表

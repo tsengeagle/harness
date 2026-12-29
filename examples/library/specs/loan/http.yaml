@@ -1,0 +1,10 @@
+spec_version: 2
+kind: http
+aggregate: Loan
+endpoints:
+  - { usecase: BorrowBook, method: POST, path: /loans, success: { status: 201, data: { loanId: id } } }
+  - { usecase: ReturnBook, method: POST, path: "/loans/{loanId}/return", success: { status: 200, data: 'null' } }
+  - usecase: GetLoan
+    method: GET
+    path: "/loans/{loanId}"
+    success: { status: 200, data: { bookId: id, reader: id, status: enum LoanStatus } }

@@ -1,0 +1,73 @@
+spec_version: 2
+kind: usecases
+aggregate: Loan
+
+error_codes:
+  - { code: ROLE_DENIED, category: denied, status: decided, source: [{ decision: D-001 }] }
+  - { code: LOAN_NOT_FOUND, category: not_found, status: decided, source: [{ decision: D-001 }] }
+  - { code: BOOK_ALREADY_BORROWED, category: conflict, status: decided, source: [{ decision: D-001 }] }
+  - { code: NOT_BORROWER, category: denied, status: decided, source: [{ decision: D-001 }] }
+
+guards:
+  - id: LN-GRD-01
+    when: 操作者的角色不在允許的角色裡
+    outcome: { result: REJECTED, code: ROLE_DENIED }
+    status: decided
+    source: [{ decision: D-001 }]
+  - id: LN-GRD-02
+    when: 借閱不存在
+    outcome: { result: REJECTED, code: LOAN_NOT_FOUND }
+    status: decided
+    source: [{ decision: D-001 }]
+
+usecases:
+  - name: BorrowBook
+    kind: command
+    summary: 讀者借一本書
+    actor: { roles: [READER] }
+    input:
+      - { name: bookId, type: id, required: true, status: decided, source: [{ decision: D-001 }] }
+    guards: [LN-GRD-01]
+    rules:
+      - id: LN-BOR-01
+        when: 這本書有 BORROWED 的借閱
+        outcome: { result: REJECTED, code: BOOK_ALREADY_BORROWED, no_change: true }
+        status: decided
+        source: [{ decision: D-001 }]
+    success:
+      state:
+        - { id: LN-BOR-S1, text: 建立一筆 BORROWED 的借閱，借書的人是操作者, status: decided, source: [{ decision: D-001 }] }
+    output:
+      fields:
+        - { name: loanId, type: id }
+      status: decided
+      source: [{ decision: D-001 }]
+
+  - name: ReturnBook
+    kind: command
+    summary: 讀者歸還自己借的書
+    actor: { roles: [READER] }
+    input:
+      - { name: loanId, type: id, required: true, status: decided, source: [{ decision: D-001 }] }
+    guards: [LN-GRD-01, LN-GRD-02]
+    rules:
+      - id: LN-RET-01
+        when: 操作者不是借書的人
+        outcome: { result: REJECTED, code: NOT_BORROWER, no_change: true }
+        status: decided
+        source: [{ decision: D-001 }]
+
+  - name: GetLoan
+    kind: query
+    summary: 看一筆借閱
+    actor: { roles: [READER, LIBRARIAN] }
+    input:
+      - { name: loanId, type: id, required: true, status: decided, source: [{ decision: D-001 }] }
+    guards: [LN-GRD-02]
+    output:
+      fields:
+        - { name: bookId, type: id }
+        - { name: reader, type: id }
+        - { name: status, type: enum LoanStatus }
+      status: decided
+      source: [{ decision: D-001 }]

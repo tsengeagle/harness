@@ -22,7 +22,7 @@ try:
 except ImportError:      # pragma: no cover
     yaml = None
 
-# 測試用的專案設定檔：操作者欄位刻意與 quality-inspection 相同，另外的測試再換成別的專案
+# 測試用的專案設定檔：操作者欄位刻意與第一個專案相同，另外的測試再換成別的專案
 PROFILE = """kind: spec-profile
 profile_version: 1
 actor_fields: { user: str, roles: str_list, hospital: str }
@@ -87,7 +87,7 @@ class SpecLintTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        # 路徑刻意不用 quality-inspection 的位置：檢查程式必須從清冊與參數讀，不能寫死
+        # 路徑刻意不用第一個專案的位置：檢查程式必須從清冊與參數讀，不能寫死
         self.write("law/manifest.txt", "@decision-log records/decisions.md\n@amendments law/amendments/\nlaw/ gate\n")
         self.write("records/decisions.md", "# 決策\n\n## D-001 — 第一條\n")
         self.write("design/model.md", "# 模型\n\n## DD-01 設計決策\n")
@@ -158,6 +158,79 @@ class SpecLintTest(unittest.TestCase):
     def test_malformed_id_fails(self):
         self.rule("SM-INV-01")["id"] = "invariant-1"
         self.assertFalse(self.run_lint()[0])
+
+    # --- 沒有 id 的項目（0.14.0）---
+
+    def unnumbered(self):
+        """可以寫出處、但沒有 id 的地方，各取一個。"""
+        attribute = self.model.setdefault("attributes", [{"name": "title", "type": "text"}])[0]
+        field = self.usecases["usecases"][0].setdefault("input", [{"name": "title", "type": "text"}])[0]
+        return {"attributes": attribute, "enums": self.model["enums"][0],
+                "error_codes": self.usecases["error_codes"][0], "input": field}
+
+    def test_unnumbered_items_may_have_no_source(self):
+        for node in self.unnumbered().values():
+            for key in ("status", "source", "question"):
+                node.pop(key, None)
+        passed, report = self.run_lint()
+        self.assertTrue(passed, report)
+
+    def test_unnumbered_items_may_have_a_source_without_a_status(self):
+        for node in self.unnumbered().values():
+            node.pop("status", None)
+            node["source"] = [{"decision": "D-001"}]
+        passed, report = self.run_lint()
+        self.assertTrue(passed, report)
+
+    def test_dangling_source_on_an_unnumbered_item_fails(self):
+        for place in self.unnumbered():
+            for status in ({}, {"status": "decided"}):
+                with self.subTest(place=place, status=status):
+                    self.setUp()
+                    node = self.unnumbered()[place]
+                    node.pop("status", None)
+                    node.update(status, source=[{"decision": "D-999"}])
+                    passed, report = self.run_lint()
+                    self.assertFalse(passed, report)
+                    self.assertIn(place, report)
+                    self.assertIn("source 指向不存在的 decision：D-999", report)
+
+    def test_a_ruling_in_the_folder_is_a_valid_source(self):
+        """一筆裁決一個檔案（@decision-dir）：出處指到目錄裡的裁決也找得到。"""
+        for node in self.unnumbered().values():
+            node.pop("status", None)
+            node["source"] = [{"decision": "D-999"}]
+        self.assertFalse(self.run_lint()[0])
+        self.write("law/manifest.txt", "@decision-log records/decisions.md\n@decision-dir records/rulings\n"
+                                       "@amendments law/amendments/\nlaw/ gate\n")
+        self.write("records/rulings/D-999.md", "## D-999 — 目錄裡的\n")
+        passed, report = self.run_lint()
+        self.assertTrue(passed, report)
+
+    def test_status_on_an_unnumbered_item_is_checked(self):
+        for fields, message in (({"status": "decided"}, "必須有 source"), ({"status": "proposed"}, "必須有 question"),
+                                ({"status": "maybe"}, "status 必須是 decided 或 proposed")):
+            with self.subTest(fields=fields):
+                self.setUp()
+                node = self.unnumbered()["attributes"]
+                for key in ("status", "source", "question"):
+                    node.pop(key, None)
+                node.update(fields)
+                passed, report = self.run_lint()
+                self.assertFalse(passed, report)
+                self.assertIn(message, report)
+
+    def test_dangling_source_of_the_whole_file_fails(self):
+        self.model["sources"] = [{"decision": "D-999"}]
+        passed, report = self.run_lint()
+        self.assertFalse(passed, report)
+        self.assertIn("model.yaml sources", report)
+
+    def test_names_that_look_like_source_are_data(self):
+        """自由的名稱（例如輸入的型別叫 source）不是出處。"""
+        self.usecases["input_types"] = {"source": [{"name": "status", "type": "text"}]}
+        passed, report = self.run_lint()
+        self.assertTrue(passed, report)
 
     def test_decided_rule_without_source_fails(self):
         del self.rule("SM-INV-01")["source"]
@@ -691,7 +764,7 @@ class SpecLintTest(unittest.TestCase):
     # --- 專案設定檔（D-064）---
 
     def use_device_profile(self):
-        """iccard 的寫法：操作者是程式，沒有角色與院區。"""
+        """另一個專案的寫法：操作者是程式，沒有角色與院區。"""
         self.write("specs/spec-profile.yaml", DEVICE_PROFILE)
         self.examples["actors"] = {"m": {"program": "iccard-localserver", "user": "doctor-1"}}
         self.usecases["error_codes"] = [{"code": "ROLE_DENIED", "category": "device_error"},
@@ -1531,6 +1604,173 @@ class SpecLintV2Test(unittest.TestCase):
         self.assertNotIn("看不到 total", report)
         self.assertIn("HTTP 契約有 total，use case 的輸出欄位表沒有", report)
 
+    # --- HTTP 契約的寫法（0.18.0） ---
+
+    COMMON = ("envelope:\n"
+              "  success: { status: literal OK, data: $data, message: text }\n"
+              "  error: { status: literal ERROR, data: 'null', message: text }\n"
+              "status_by_category: { denied: 403 }\n"
+              "transport_codes:\n  - { code: UNAUTHORIZED, status: 401 }\n"
+              "unexpected_error: { code: INTERNAL_ERROR, status: 500 }\n")
+    FULL_HTTP = ("base_path: /api\n"
+                 "envelope:\n"
+                 "  success: $data\n"
+                 "  error: { status: literal ERROR, data: 'null', 'detail?': object }\n"
+                 "error_messages: { NOT_FOUND: '找不到$' }\n"
+                 "shapes:\n"
+                 "  row:\n"
+                 "    caseId: id\n"
+                 "    status: enum CaseStatus\n"
+                 "    batch: 'enum sampling-batch.SamplingBatchStatus?'\n"
+                 "    'note?': 'zh?'\n"
+                 "    kind: literal CASE\n"
+                 "    done: 'true'\n"
+                 "    tags: [text]\n"
+                 "    extra: object\n"
+                 "    at: datetime\n"
+                 "endpoints:\n"
+                 "  - usecase: ListReviewCases\n"
+                 "    method: GET\n"
+                 "    path: /review-cases\n"
+                 "    success:\n"
+                 "      status: 200\n"
+                 "      data: { content: [ { caseId: id } ] }\n")
+
+    def http(self, old=None, new=None, common=None):
+        self.write("specs/review-case/http.yaml", self.FULL_HTTP if old is None else self.FULL_HTTP.replace(old, new))
+        self.write("specs/http-common.yaml", self.COMMON if common is None else common)
+        if old is not None:
+            self.assertIn(old, self.FULL_HTTP)
+
+    def test_every_way_of_writing_a_contract_passes_and_objects_are_counted(self):
+        self.http()
+        passed, report = self.lint()
+        self.assertTrue(passed, report)
+        self.assertIn("http.yaml 有 2 處 object", report)
+        self.assertIn("specs/http-common.yaml：問題 0 個", report)
+
+    def test_what_a_contract_may_not_say(self):
+        row = "    caseId: id\n"
+        data = "      data: { content: [ { caseId: id } ] }\n"
+        for old, new, expected in (
+                (row, "    caseId: txet\n", "http.yaml shapes.row.caseId：不認得的型別 txet。固定的值寫成「literal txet」"),
+                (row, "    caseId: OK\n", "不認得的型別 OK"),
+                (row, "    caseId: literal\n", "固定的值要寫成「literal <值>」"),
+                (row, "    caseId: null\n", "null、true、false 要加引號"),
+                (row, "    caseId: true\n", "null、true、false 要加引號"),
+                (row, "    caseId: $data\n", "$data 只能用在回應的外殼"),
+                (row, "    caseId: enum Missing\n", "列舉 Missing 不在 review-case 的 model.yaml"),
+                (row, "    caseId: enum sampling-batch.CaseStatus\n", "列舉 CaseStatus 不在 sampling-batch 的 model.yaml"),
+                (row, "    caseId: enum nowhere.CaseStatus\n", "沒有 nowhere 這個目錄"),
+                ("    tags: [text]\n", "    tags: [text, id]\n", "清單要剛好一個元素"),
+                ("    tags: [text]\n", "    tags: []\n", "清單要剛好一個元素"),
+                ("base_path: /api\n", "base_pat: /api\n", "http.yaml 最上層：不認得的欄位 base_pat"),
+                ("    method: GET\n", "    method: get\n", "ListReviewCases：method 要是大寫的 HTTP 方法"),
+                ("    path: /review-cases\n", "    path: review-cases\n", "path 要以 / 開頭"),
+                ("    path: /review-cases\n", "    path: /review-cases\n    outpt_from: x\n", "不認得的欄位 outpt_from"),
+                ("      status: 200\n", "      status: '200'\n", "status 要是 HTTP 狀態碼"),
+                ("      status: 200\n", "      status: 200\n      redirect: yes please\n", "redirect 只能寫 true"),
+                ("      status: 200\n", "      status: 200\n      file: csv\n", "file 要是空的"),
+                (data, "", "要有 data 或 variants 其中一個"),
+                (data, data + "      variants: []\n", "要有 data 或 variants 其中一個"),
+                (data, "      variants:\n        - { name: a, data: { content: [ { caseId: id } ] } }\n", "至少兩種形狀"),
+                (data, "      variants:\n        - { name: a, data: { content: [ { caseId: id } ] } }\n"
+                       "        - { name: a, data: { content: [ { caseId: id } ] } }\n", "形狀要有 name，而且不能重複"),
+                ("  - usecase: ListReviewCases\n", "  - usecase: ListNothing\n", "http.yaml ListNothing：usecases.yaml 沒有這個操作"),
+                ("error_messages: { NOT_FOUND: '找不到$' }\n", "error_messages: { NOT_FOUND: '找不到(' }\n", "不是合法的正規表示式"),
+                ("  success: $data\n", "", "http.yaml envelope：要有 success"),
+        ):
+            with self.subTest(new):
+                self.http(old, new)
+                self.assert_blocked(expected)
+
+    def test_variants_file_redirect_and_transition_are_allowed(self):
+        shape = "{ content: [ { caseId: id } ] }"
+        for old, new in (
+                ("      data: %s\n" % shape, "      variants:\n        - { name: a, data: %s }\n"
+                                              "        - { name: b, data: %s, transition: D-001 }\n" % (shape, shape)),
+                ("      status: 200\n", "      status: 200\n      file: { media_type: text/csv }\n"),
+                ("      status: 200\n", "      status: 200\n      file:\n"),
+                ("      status: 200\n", "      status: 302\n      redirect: true\n      transition: D-001\n"),
+        ):
+            with self.subTest(new):
+                self.http(old, new)
+                passed, report = self.lint()
+                self.assertTrue(passed, report)
+
+    OTHER_HTTP = ("%sendpoints:\n"
+                  "  - usecase: ExecuteSampling\n"
+                  "    method: %s\n"
+                  "    path: %s\n"
+                  "    success: { status: 200, data: { caseId: id } }\n")
+    TWICE = "GET /api/review-cases 在 review-case 的 http.yaml 已經寫過（ListReviewCases）。一個端點只寫一份契約"
+
+    def other_http(self, method="GET", path="/review-cases", base="base_path: /api\n"):
+        self.http()
+        self.write("specs/sampling-batch/http.yaml", self.OTHER_HTTP % (base, method, path))
+        return self.lint()
+
+    def test_one_endpoint_written_in_two_directories_is_blocked(self):
+        passed, report = self.other_http()
+        self.assertFalse(passed, report)
+        self.assertIn("http.yaml ExecuteSampling：" + self.TWICE, report)
+        self.assertIn("另一個目錄的範例用 <目錄>.<操作> 引用它", report)
+
+    def test_another_method_path_or_prefix_is_another_endpoint(self):
+        for label, options in (("方法不同", {"method": "POST"}), ("路徑不同", {"path": "/review-cases/all"}),
+                               ("前綴不同", {"base": "base_path: /v2\n"})):
+            with self.subTest(label):
+                _, report = self.other_http(**options)
+                self.assertNotIn("已經寫過", report)
+
+    def test_the_prefix_and_parameter_names_do_not_hide_the_same_endpoint(self):
+        _, report = self.other_http(path="/api/review-cases", base="base_path: ''\n")
+        self.assertIn(self.TWICE, report)
+        _, report = self.other_http(base="")
+        self.assertNotIn("已經寫過", report, "共用層沒有前綴時，沒有寫前綴的目錄是 /review-cases")
+        self.http(common=self.COMMON + "base_path: /api\n")
+        self.write("specs/sampling-batch/http.yaml", self.OTHER_HTTP % ("", "GET", "/review-cases"))
+        _, report = self.lint()
+        self.assertIn(self.TWICE, report, "沒有寫前綴的目錄用共用層的")
+        self.http("    path: /review-cases\n", "    path: /review-cases/{id}\n")
+        self.write("specs/sampling-batch/http.yaml", self.OTHER_HTTP % ("base_path: /api\n", "GET", "/review-cases/{caseId}"))
+        _, report = self.lint()
+        self.assertIn("GET /api/review-cases/{caseId} 在 review-case 的 http.yaml 已經寫過（ListReviewCases）", report)
+
+    def test_one_endpoint_written_twice_in_one_contract_is_blocked(self):
+        self.http("endpoints:\n", "endpoints:\n  - usecase: GetReviewCase\n    method: GET\n    path: /review-cases\n"
+                                   "    success: { status: 200, data: { caseId: id } }\n")
+        passed, report = self.lint()
+        self.assertFalse(passed, report)
+        self.assertIn("http.yaml ListReviewCases：GET /api/review-cases 在這份契約已經寫過（GetReviewCase）。一個端點只寫一次", report)
+
+    def test_a_broken_contract_does_not_break_the_duplicate_check(self):
+        self.http()
+        for text in ("endpoints: [\n", "endpoints: 3\n", "endpoints:\n  - 3\n  - { usecase: X, method: 1, path: 2 }\n", "- 1\n"):
+            with self.subTest(text):
+                self.write("specs/sampling-batch/http.yaml", text)
+                _, report = self.lint()
+                self.assertNotIn("已經寫過", report)
+
+    def test_the_common_file_is_checked_too(self):
+        for old, new, expected in (
+                ("literal OK", "OK", "specs/http-common.yaml：問題 1 個\n  [問題] envelope.success.status：不認得的型別 OK"),
+                ("  error: { status: literal ERROR, data: 'null', message: text }\n", "", "envelope：要有 error"),
+                ("denied: 403", "denied: forbidden", "status_by_category.denied：status 要是 HTTP 狀態碼"),
+                ("{ code: UNAUTHORIZED, status: 401 }", "{ status: 401 }", "transport_codes[0]：要有 code"),
+                ("unexpected_error:", "unexpected:", "最上層：不認得的欄位 unexpected"),
+                ("envelope:", "envelop:", "最上層：要有 envelope"),
+        ):
+            with self.subTest(new):
+                self.assertIn(old, self.COMMON)
+                self.http(common=self.COMMON.replace(old, new))
+                self.assert_blocked(expected)
+
+    def test_a_contract_that_is_not_yaml_is_a_problem(self):
+        self.http()
+        self.write("specs/review-case/http.yaml", "endpoints: [\n")
+        self.assert_blocked("http.yaml：不是合法的 YAML")
+
     # --- D-148：HTTP 契約第一層的欄位要等於 use case 的輸出欄位表 ---
 
     def test_contract_field_must_be_in_the_output_table(self):
@@ -1742,7 +1982,7 @@ class SpecLintQueryAuthorizationTest(unittest.TestCase):
         self.write("specs/review-case/http.yaml",
                    "spec_version: 2\nkind: http\naggregate: ReviewCase\nendpoints:\n"
                    "  - usecase: ListReviewCases\n    method: GET\n    path: /review-cases\n"
-                   "    success: { status: 200, data: { content: list } }\n")
+                   "    success: { status: 200, data: { content: [ { caseId: id } ] } }\n")
         self.change(self.EXAMPLES, self.ACROSS_HOSPITALS, self.ACROSS_HOSPITALS
                     + "\n  - name: rejects_listing_by_a_reviewer_over_http\n"
                       "    basis: [RC-G-01]\n"
@@ -1922,7 +2162,7 @@ class SpecLintHttpStepTest(unittest.TestCase):
         self.change(self.EXAMPLES, "    as: manager_h1\n    then: { result: REJECTED, code: VALIDATION_ERROR }\n\n  # ---------- ListReviewCases",
                     "    as: anonymous\n    then: { result: REJECTED, code: UNAUTHORIZED }\n\n  # ---------- ListReviewCases")
         self.assert_blocked("code UNAUTHORIZED 不在")
-        self.write("specs/http-common.yaml", "transport_codes:\n  - { code: UNAUTHORIZED, status: 401 }\n")
+        self.write("specs/http-common.yaml", SpecLintV2Test.COMMON)
         passed, report = self.lint()
         self.assertTrue(passed, report)
 
@@ -1953,7 +2193,8 @@ class SpecLintHttpStepTest(unittest.TestCase):
 
     def test_path_must_match_http_yaml_when_present(self):
         self.write("specs/review-case/http.yaml", "endpoints:\n  - { usecase: AssignReviewCase, method: POST, "
-                   "path: \"/review-cases/{caseId}/assign-reviewer\" }\n")
+                   "path: \"/review-cases/{caseId}/assign-reviewer\",\n"
+                   "      success: { status: 200, data: 'null' } }\n")
         passed, report = self.lint()
         self.assertTrue(passed, report)
         self.replace_example("/assign-reviewer\"", "/assign-somebody\"")

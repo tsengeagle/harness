@@ -1,0 +1,9 @@
+id: R-xx                          # 改成專案裡的下一個編號，目錄的名稱也要相同
+title: 呼叫外部服務要有等候上限
+sources: [<這次修法的裁決>]       # 例如 [D-070]；來自原則時加上 P-xx
+why: 沒有寫 timeout 的呼叫，對方不回應時會一直等。排程的程序卡住之後，後面的排程都不會再執行。
+fix: 呼叫時加上 timeout。requests、Gitlab、JIRA 與 subprocess.run 都有這個參數。
+files: ["app/**/*.py"]   # 改成專案的目錄；samples/ 底下的路徑要跟著改
+check:
+  kind: command
+  run: [python, check.py]

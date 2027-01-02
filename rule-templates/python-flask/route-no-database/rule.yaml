@@ -1,0 +1,9 @@
+id: R-xx                          # 改成專案裡的下一個編號，目錄的名稱也要相同
+title: 路由不直接用資料庫
+sources: [<這次修法的裁決>]       # 例如 [D-070]；來自原則時加上 P-xx
+why: 路由自己查資料庫，規則就散在路由裡，排程與測試用不到。把資料庫當參數傳給服務也算：路由不應該知道服務用哪個資料庫。
+fix: 把查詢搬到 app/services 的函式，路由呼叫它。服務自己 import 資料庫，不由路由傳進來。
+files: ["app/routes/**/*.py"]   # 改成專案的目錄；samples/ 底下的路徑要跟著改
+check:
+  kind: pattern
+  forbid: '\bmongo\.db\b|app\.extensions\.(mongodb|oracle)\b|from app\.extensions import .*\b(mongo|oracle)\b'

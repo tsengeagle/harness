@@ -1,0 +1,9 @@
+id: R-xx                          # 改成專案裡的下一個編號，目錄的名稱也要相同
+title: 不用 print()
+sources: [<這次修法的裁決>]       # 例如 [D-070]；來自原則時加上 P-xx
+why: print 的內容沒有時間、沒有等級，在正式機和別的輸出混在一起，也不會被紀錄的設定管到。
+fix: 改用 logger（from app import logger）：logger.info、logger.warning、logger.error。
+files: ["app/**/*.py"]   # 改成專案的目錄；samples/ 底下的路徑要跟著改
+check:
+  kind: pattern
+  forbid: '^\s*print\('

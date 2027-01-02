@@ -28,6 +28,8 @@ v2.0（D-065）：寫 spec_version: 2 的目錄才適用，spec_version: 1 的�
 
 D-133：斷言的 output、only 與 save 用到的第一層欄位，必須在 use case 的 output.fields 或 output.variants；absent 不檢查。
 
+0.14.0：沒有 id 的項目（屬性、列舉、錯誤代碼、輸入欄位等）寫了出處，也要指向存在的東西。
+
 用法：
     python3 spec_lint.py [--repo .] [--specs specs] [--manifest law/manifest.txt]
                          [--design-docs DIR] [--testing-docs DIR] [--report-only DIR ...]
@@ -90,7 +92,8 @@ def _list(item):
 
 SOURCE_ITEM = _map({"decision": "str", "design_decision": "str", "doc": "str", "section": "str",
                     "example": "str", "scenario": "str", "rule": "str"})
-RULE_META = {"status": "str", "source": _list(SOURCE_ITEM), "question": "str"}
+SOURCE_LIST = _list(SOURCE_ITEM)
+RULE_META = {"status": "str", "source": SOURCE_LIST, "question": "str"}
 
 
 def _ruled(fields):
@@ -399,6 +402,36 @@ def schema_problems(node, schema, path):
     return out
 
 
+def sourced_nodes(node, schema, path):
+    """可以寫出處的地方，回傳 (路徑, 節點, 是不是 source 項目的清單) 的清單。
+
+    照欄位表走，不看欄位名稱：範例的輸入、自由的名稱也可能叫 source。
+    """
+    if isinstance(schema, str):
+        return []
+    kind, inner = schema
+    if schema == SOURCE_LIST:
+        return [(path, node, True)]
+    if kind == "list" and isinstance(node, list):
+        out = []
+        for index, item in enumerate(node):
+            names = [item[key] for key in ("name", "id", "code", "event", "guard")
+                     if isinstance(item.get(key), str)] if isinstance(item, dict) else []
+            out += sourced_nodes(item, inner, "%s[%s]" % (path, names[0] if names else index))
+        return out
+    if kind not in ("named", "map") or not isinstance(node, dict):
+        return []
+    out = []
+    ruled = kind == "map" and set(RULE_META) <= set(inner)
+    if ruled:
+        out.append((path, node, False))
+    for key, value in node.items():
+        child = inner if kind == "named" else inner.get(key)
+        if child is not None and not (ruled and key in RULE_META):
+            out += sourced_nodes(value, child, "%s.%s" % (path, key) if path else str(key))
+    return out
+
+
 def strip_notes(node):
     """比較範例時忽略 note。範例的輸入與預期輸出是資料，裡面的 note 也一併忽略：寧可少擋，不可誤擋。"""
     if isinstance(node, dict):
@@ -441,6 +474,17 @@ def heading_exists(text, key):
     return re.search(r"(?m)^#+\s*%s\b" % re.escape(key), text) is not None
 
 
+def ruling_files(repo, manifest_text):
+    """清冊 @decision-dir 指的目錄裡的裁決檔（一筆裁決一個 D-<編號>.md）的內容。沒有這個指示時是空的。"""
+    for line in manifest_text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "@decision-dir":
+            folder = os.path.join(repo, parts[1])
+            names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+            return [read(os.path.join(folder, name)) for name in names if re.match(r"^D-\d+\.md$", name)]
+    return []
+
+
 def decision_log_path(repo, manifest_rel):
     """從律法清冊讀 @decision-log。專案專屬的路徑一律來自清冊，不寫死在這裡。"""
     manifest = os.path.join(repo, manifest_rel)
@@ -461,7 +505,7 @@ def load_transport_codes(specs_dir):
     try:
         doc = yaml.safe_load(read(path)) or {}
     except yaml.YAMLError:
-        return set()  # http-common.yaml 由 HttpContractFilesTest 檢查，這裡不重複
+        return set()  # http-common.yaml 的寫法由 check_http_common 檢查，這裡不重複
     return {item.get("code") for item in doc.get("transport_codes") or [] if isinstance(item, dict)}
 
 
@@ -474,7 +518,8 @@ class Context:
         log = os.path.join(repo, log_rel)
         if not os.path.isfile(log):
             raise NotEvaluated("找不到決策紀錄 %s（清冊的 @decision-log）" % log_rel)
-        self.decision_log = read(log)
+        # 決策紀錄，加上裁決目錄裡的每個檔案（清冊的 @decision-dir）：裁決在哪一邊都找得到
+        self.decision_log = "\n".join([read(log)] + ruling_files(repo, read(os.path.join(repo, manifest_rel))))
         self.transport_codes = load_transport_codes(specs_dir)
         # None 代表專案沒有設定：用到該類出處的規則會被列為問題
         self.design_text = read_dir_text(os.path.join(repo, design_rel)) if design_rel else None
@@ -639,21 +684,7 @@ class Aggregate:
 
     def check_rule(self, rule_id, name, rule, all_ids):
         where = "%s %s" % (name, rule_id)
-        status = rule.get("status")
-        if status == "decided":
-            sources = rule.get("source")
-            if not sources:
-                self.error(where, "decided 的規則必須有 source")
-            else:
-                self.check_sources(where, sources, all_ids)
-        elif status == "proposed":
-            question = rule.get("question")
-            if not isinstance(question, str) or not re.match(r"^Q-\d+$", question):
-                self.error(where, "proposed 的規則必須有 question（例如 Q-07）")
-            elif not heading_exists(self.open_questions, question):
-                self.error(where, "question %s 不在 OPEN-QUESTIONS.md 的標題裡" % question)
-        else:
-            self.error(where, "status 必須是 decided 或 proposed，實際是 %r" % (status,))
+        self.check_status(where, rule, all_ids)
         outcome = rule.get("outcome")
         if outcome is None:
             if rule_id in self.needs_outcome:
@@ -669,6 +700,42 @@ class Aggregate:
                 self.error(where, "code 必須是字串，實際是 %r" % (code,))
             elif code not in self.error_codes:
                 self.error(where, "code %s 沒有定義在 error_codes" % code)
+
+    def check_status(self, where, rule, all_ids):
+        """status、source、question 三個欄位：有依據的要指向存在的東西，還沒裁決的要有題號。"""
+        status = rule.get("status")
+        if status == "decided":
+            sources = rule.get("source")
+            if not sources:
+                self.error(where, "decided 的規則必須有 source")
+            else:
+                self.check_sources(where, sources, all_ids)
+        elif status == "proposed":
+            question = rule.get("question")
+            if not isinstance(question, str) or not re.match(r"^Q-\d+$", question):
+                self.error(where, "proposed 的規則必須有 question（例如 Q-07）")
+            elif not heading_exists(self.open_questions, question):
+                self.error(where, "question %s 不在 OPEN-QUESTIONS.md 的標題裡" % question)
+        else:
+            self.error(where, "status 必須是 decided 或 proposed，實際是 %r" % (status,))
+
+    def check_unnumbered_sources(self, all_ids):
+        """沒有 id 的項目（屬性、列舉、錯誤代碼、輸入欄位……）與檔案的 sources。
+
+        這些項目可以不寫出處，也可以只寫 source 不寫 status；寫了的就要核對。
+        """
+        for name in ("model.yaml", "usecases.yaml"):
+            schema = self.ctx.schemas_by_version[self.version][name]
+            for path, node, is_list in sourced_nodes(self.docs.get(name) or {}, schema, ""):
+                where = "%s %s" % (name, path)
+                if is_list:
+                    self.check_sources(where, node, all_ids)
+                elif isinstance(node.get("id"), str):
+                    continue        # 規則，由 check_rule 檢查
+                elif "status" in node:
+                    self.check_status(where, node, all_ids)
+                elif "source" in node:
+                    self.check_sources(where, node["source"], all_ids)
 
     def check_sources(self, where, sources, all_ids):
         if not isinstance(sources, list):
@@ -1058,9 +1125,9 @@ class Aggregate:
         if not os.path.isfile(contract):
             return
         try:
-            endpoints = (yaml.safe_load(read(contract)) or {}).get("endpoints") or []
+            endpoints = contract_endpoints(yaml.safe_load(read(contract)))
         except yaml.YAMLError:
-            return  # http.yaml 由 HttpContractFilesTest 檢查，這裡不重複
+            return  # http.yaml 的寫法由 check_http_format 檢查，這裡不重複
         mine = path.rstrip("/").split("/")
         for endpoint in endpoints:
             if not isinstance(endpoint, dict) or endpoint.get("method") != method:
@@ -1206,7 +1273,7 @@ class Aggregate:
         if not isinstance(request, dict) or not isinstance(request.get("path"), str) or not os.path.isfile(contract):
             return None
         try:
-            endpoints = (yaml.safe_load(read(contract)) or {}).get("endpoints") or []
+            endpoints = contract_endpoints(yaml.safe_load(read(contract)))
         except yaml.YAMLError:
             return None
         mine = request["path"].rstrip("/").split("/")
@@ -1605,7 +1672,7 @@ def check_visible_to_http(aggregates):
 
     否則那個角色的回應不是帶著它不該看到的值，就是違反契約；這時契約要用 variants 寫出另一種形狀。
     只判斷第一層、而且名稱在 use case 輸出欄位表裡的欄位：更深的層，契約與 use case 的欄位名稱常常不同
-    （例如 versionNo 與 currentVersionNumber），對不上就不判斷。HTTP 契約本身的格式由 HttpContractFilesTest 檢查。
+    （例如 versionNo 與 currentVersionNumber），對不上就不判斷。HTTP 契約本身的寫法由 check_http_format 檢查。
     """
     for agg in aggregates:
         if agg.lenient or agg.version != 2:
@@ -1614,9 +1681,9 @@ def check_visible_to_http(aggregates):
         if not os.path.isfile(contract):
             continue
         try:
-            endpoints = (yaml.safe_load(read(contract)) or {}).get("endpoints") or []
+            endpoints = contract_endpoints(yaml.safe_load(read(contract)))
         except yaml.YAMLError:
-            continue  # 格式錯誤由 HttpContractFilesTest 擋下
+            continue  # 格式錯誤由 check_http_format 擋下
         shapes = {}
         for endpoint in endpoints if isinstance(endpoints, list) else []:
             success = endpoint.get("success") if isinstance(endpoint, dict) else None
@@ -1655,12 +1722,12 @@ def check_output_http(aggregates):
         if not os.path.isfile(contract):
             continue
         try:
-            endpoints = (yaml.safe_load(read(contract)) or {}).get("endpoints") or []
+            endpoints = contract_endpoints(yaml.safe_load(read(contract)))
         except yaml.YAMLError:
-            continue  # 格式錯誤由 HttpContractFilesTest 擋下
+            continue  # 格式錯誤由 check_http_format 擋下
         for endpoint in endpoints if isinstance(endpoints, list) else []:
             if not isinstance(endpoint, dict) or endpoint.get("usecase") not in agg.usecases:
-                continue  # use case 不存在由 HttpContractFilesTest 擋下
+                continue  # use case 不存在由 check_http_format 擋下
             name = endpoint["usecase"]
             where = "http.yaml %s" % name
             success = endpoint.get("success") if isinstance(endpoint.get("success"), dict) else {}
@@ -1694,6 +1761,283 @@ def check_output_http(aggregates):
             for field in sorted(contract_fields - declared):
                 agg.error(where, "HTTP 契約有 %s，use case 的輸出欄位表沒有：補進輸出欄位表，"
                                  "名稱不同時用 output_names 寫出對照" % field)
+
+
+# ---------- HTTP 契約的寫法（0.18.0） ----------
+
+HTTP_SCALARS = {"id", "text", "int", "decimal", "boolean", "datetime", "object", "zh"}
+HTTP_CONSTANTS = {"null", "true", "false"}
+HTTP_ENUM = re.compile(r"enum (?:([a-z][a-z0-9-]*)\.)?([A-Za-z][A-Za-z0-9]*)$")
+HTTP_FILE_KEYS = {"spec_version", "kind", "aggregate", "base_path", "envelope", "error_messages", "shapes", "endpoints"}
+HTTP_COMMON_KEYS = {"spec_version", "kind", "base_path", "envelope", "status_by_category", "transport_codes",
+                    "unexpected_error"}
+HTTP_ENDPOINT_KEYS = {"usecase", "method", "path", "success", "envelope", "output_from", "output_names"}
+HTTP_SUCCESS_KEYS = {"status", "data", "variants", "file", "redirect", "transition"}
+HTTP_VARIANT_KEYS = {"name", "data", "transition"}
+
+
+class HttpFormat:
+    """檢查一份 http.yaml 或 http-common.yaml 的寫法。enums 是 {目錄: 列舉名稱的集合}，here 是這份檔案的目錄。"""
+
+    def __init__(self, enums, here, report):
+        self.enums, self.here, self.report = enums, here, report
+        self.objects = 0
+
+    def keys(self, where, doc, allowed):
+        if not isinstance(doc, dict):
+            self.report(where, "要是對應表")
+            return {}
+        for key in sorted(str(k) for k in set(doc) - allowed):
+            self.report(where, "不認得的欄位 %s" % key)
+        return doc
+
+    def scalar(self, where, value, in_envelope):
+        if not isinstance(value, str):
+            self.report(where, "形狀的值要是文字、對應表或清單，實際是 %r。null、true、false 要加引號" % (value,))
+            return
+        if value == "$data":
+            if not in_envelope:
+                self.report(where, "$data 只能用在回應的外殼")
+            return
+        if value in HTTP_CONSTANTS:
+            return
+        if value.startswith("literal"):
+            if not value[8:].strip() or value[7:8] != " ":
+                self.report(where, "固定的值要寫成「literal <值>」")
+            return
+        base = value[:-1] if value.endswith("?") else value
+        if base == "object":
+            self.objects += 1
+        if base in HTTP_SCALARS:
+            return
+        found = HTTP_ENUM.match(base)
+        if found:
+            owner = found.group(1) or self.here
+            if owner not in self.enums:
+                self.report(where, "列舉 %s：沒有 %s 這個目錄" % (base[5:], owner))
+            elif found.group(2) not in self.enums[owner]:
+                self.report(where, "列舉 %s 不在 %s 的 model.yaml" % (found.group(2), owner))
+            return
+        self.report(where, "不認得的型別 %s。固定的值寫成「literal %s」" % (value, value))
+
+    def shape(self, where, value, in_envelope=False):
+        if isinstance(value, dict):
+            for key, sub in value.items():
+                if not isinstance(key, str) or key in ("", "?"):
+                    self.report(where, "欄位名稱要是文字，實際是 %r" % (key,))
+                    continue
+                self.shape("%s.%s" % (where, key), sub, in_envelope)
+        elif isinstance(value, list):
+            if len(value) != 1:
+                self.report(where, "清單要剛好一個元素（代表每一項的形狀），實際 %d 個" % len(value))
+            for item in value:
+                self.shape(where + "[]", item, in_envelope)
+        else:
+            self.scalar(where, value, in_envelope)
+
+    def envelope(self, where, value):
+        value = self.keys(where, value, {"success", "error"})
+        for key in ("success", "error"):
+            if key not in value:
+                self.report(where, "要有 %s" % key)
+            else:
+                self.shape("%s.%s" % (where, key), value[key], in_envelope=True)
+
+    def status(self, where, value):
+        if isinstance(value, bool) or not isinstance(value, int) or not 100 <= value <= 599:
+            self.report(where, "status 要是 HTTP 狀態碼，實際是 %r" % (value,))
+
+    def common(self, doc):
+        doc = self.keys("最上層", doc, HTTP_COMMON_KEYS)
+        if "envelope" not in doc:
+            self.report("最上層", "要有 envelope")
+        else:
+            self.envelope("envelope", doc["envelope"])
+        categories = doc.get("status_by_category", {})
+        if not isinstance(categories, dict):
+            self.report("status_by_category", "要是 { 錯誤分類: 狀態碼 } 的對應表")
+        else:
+            for name, value in categories.items():
+                self.status("status_by_category.%s" % name, value)
+        codes = doc.get("transport_codes", [])
+        for index, item in enumerate(codes if isinstance(codes, list) else [None]):
+            where = "transport_codes[%d]" % index
+            item = self.keys(where, item, {"code", "status"})
+            if not isinstance(item.get("code"), str):
+                self.report(where, "要有 code")
+            self.status(where, item.get("status"))
+        if "unexpected_error" in doc:
+            item = self.keys("unexpected_error", doc["unexpected_error"], {"code", "status"})
+            if not isinstance(item.get("code"), str):
+                self.report("unexpected_error", "要有 code")
+            self.status("unexpected_error", item.get("status"))
+
+    def contract(self, doc):
+        doc = self.keys("最上層", doc, HTTP_FILE_KEYS)
+        if "envelope" in doc:
+            self.envelope("envelope", doc["envelope"])
+        shapes = doc.get("shapes", {})
+        if not isinstance(shapes, dict):
+            self.report("shapes", "要是 { 名稱: 形狀 } 的對應表")
+        else:
+            for name, value in shapes.items():
+                self.shape("shapes.%s" % name, value)
+        messages = doc.get("error_messages", {})
+        if not isinstance(messages, dict):
+            self.report("error_messages", "要是 { 錯誤代碼: 正規表示式 } 的對應表")
+        else:
+            for code, pattern in messages.items():
+                try:
+                    re.compile(pattern)
+                except (re.error, TypeError):
+                    self.report("error_messages.%s" % code, "不是合法的正規表示式")
+        endpoints = doc.get("endpoints")
+        if not isinstance(endpoints, list):
+            self.report("最上層", "endpoints 要是清單")
+            return
+        for index, endpoint in enumerate(endpoints):
+            name = endpoint.get("usecase") if isinstance(endpoint, dict) else None
+            where = name if isinstance(name, str) else "endpoints[%d]" % index
+            endpoint = self.keys(where, endpoint, HTTP_ENDPOINT_KEYS)
+            if not isinstance(name, str):
+                self.report(where, "要有 usecase")
+            if not isinstance(endpoint.get("method"), str) or not re.fullmatch("[A-Z]+", endpoint["method"]):
+                self.report(where, "method 要是大寫的 HTTP 方法")
+            if not isinstance(endpoint.get("path"), str) or not endpoint["path"].startswith("/"):
+                self.report(where, "path 要以 / 開頭")
+            if "envelope" in endpoint:
+                self.envelope(where + " envelope", endpoint["envelope"])
+            self.success(where, endpoint.get("success"))
+
+    def success(self, where, value):
+        value = self.keys(where + " success", value, HTTP_SUCCESS_KEYS)
+        self.status(where + " success", value.get("status"))
+        if ("data" in value) == ("variants" in value):
+            self.report(where + " success", "要有 data 或 variants 其中一個")
+        if "data" in value:
+            self.shape(where + " data", value["data"])
+        if "variants" in value:
+            variants = value["variants"]
+            if not isinstance(variants, list) or len(variants) < 2:
+                self.report(where + " variants", "至少兩種形狀")
+                variants = []
+            names = []
+            for index, variant in enumerate(variants):
+                here = "%s variants[%d]" % (where, index)
+                variant = self.keys(here, variant, HTTP_VARIANT_KEYS)
+                if not isinstance(variant.get("name"), str) or variant["name"] in names:
+                    self.report(here, "形狀要有 name，而且不能重複")
+                names.append(variant.get("name"))
+                if "data" not in variant:
+                    self.report(here, "形狀要有 data")
+                else:
+                    self.shape("%s（%s）data" % (where, variant.get("name")), variant["data"])
+        if "file" in value:
+            file = value["file"]
+            if file is not None and not (isinstance(file, dict) and set(file) <= {"media_type"}
+                                         and all(isinstance(v, str) for v in file.values())):
+                self.report(where + " success", "file 要是空的，或 { media_type: <媒體類型> }")
+        if "redirect" in value and value["redirect"] is not True:
+            self.report(where + " success", "redirect 只能寫 true")
+
+
+def enum_names(aggregates):
+    found = {}
+    for agg in aggregates:
+        model = agg.docs.get("model.yaml")
+        enums = model.get("enums") if isinstance(model, dict) else None
+        found[agg.dirname] = {e["name"] for e in enums if isinstance(e, dict) and isinstance(e.get("name"), str)} \
+            if isinstance(enums, list) else set()
+    return found
+
+
+def check_http_format(aggregates):
+    """每個目錄的 http.yaml 的寫法。格式見 SPEC-FORMAT.md 第 5 節。"""
+    enums = enum_names(aggregates)
+    for agg in aggregates:
+        path = os.path.join(agg.path, "http.yaml")
+        if agg.version != 2 or not os.path.isfile(path):
+            continue
+        try:
+            doc = yaml.safe_load(read(path))
+        except yaml.YAMLError as error:
+            agg.error("http.yaml", "不是合法的 YAML：%s" % str(error).splitlines()[0])
+            continue
+        checker = HttpFormat(enums, agg.dirname, lambda where, message: agg.error("http.yaml %s" % where, message))
+        checker.contract(doc)
+        endpoints = doc.get("endpoints") if isinstance(doc, dict) else None
+        for endpoint in endpoints if isinstance(endpoints, list) else []:
+            name = endpoint.get("usecase") if isinstance(endpoint, dict) else None
+            if isinstance(name, str) and name not in agg.usecases:
+                agg.error("http.yaml %s" % name, "usecases.yaml 沒有這個操作")
+        if checker.objects:
+            agg.notes.append("http.yaml 有 %d 處 object：任意內容的物件，形狀還沒有立法" % checker.objects)
+
+
+def contract_endpoints(doc):
+    """http.yaml 的 endpoints；檔案不是對應表、或 endpoints 不是清單時是空的（寫法的問題由 check_http_format 報）。"""
+    endpoints = doc.get("endpoints") if isinstance(doc, dict) else None
+    return endpoints if isinstance(endpoints, list) else []
+
+
+def check_one_contract_per_endpoint(specs_dir, aggregates):
+    """一個端點只寫一份契約：同一個方法與完整路徑，在全部的 http.yaml 裡只能出現一次。
+
+    完整路徑是路徑的前綴（目錄自己的 base_path，沒有時用共用層的）加上端點的 path；路徑參數的名稱不算。
+    兩份契約各自的範例都會通過，所以寫的形狀不同也沒有人發現。
+    """
+    common_base = ""
+    common = os.path.join(specs_dir, "http-common.yaml")
+    if os.path.isfile(common):
+        try:
+            doc = yaml.safe_load(read(common))
+        except yaml.YAMLError:
+            doc = None
+        if isinstance(doc, dict) and isinstance(doc.get("base_path"), str):
+            common_base = doc["base_path"]
+    seen = {}
+    for agg in aggregates:
+        path = os.path.join(agg.path, "http.yaml")
+        if agg.version != 2 or not os.path.isfile(path):
+            continue
+        try:
+            doc = yaml.safe_load(read(path))
+        except yaml.YAMLError:
+            continue  # 已由 check_http_format 報過
+        if not isinstance(doc, dict) or not isinstance(doc.get("endpoints"), list):
+            continue
+        base = doc["base_path"] if isinstance(doc.get("base_path"), str) else common_base
+        for endpoint in doc["endpoints"]:
+            if not isinstance(endpoint, dict) or not isinstance(endpoint.get("method"), str) \
+                    or not isinstance(endpoint.get("path"), str):
+                continue
+            full = base + endpoint["path"]
+            key = (endpoint["method"], re.sub(r"\{[^}]*\}", "{}", full))
+            name = endpoint.get("usecase") if isinstance(endpoint.get("usecase"), str) else "?"
+            first = seen.get(key)
+            if first is None:
+                seen[key] = (agg, name, full)
+            elif first[0] is agg:
+                agg.error("http.yaml %s" % name, "%s %s 在這份契約已經寫過（%s）。一個端點只寫一次" % (
+                    endpoint["method"], full, first[1]))
+            else:
+                agg.error("http.yaml %s" % name, (
+                    "%s %s 在 %s 的 http.yaml 已經寫過（%s）。一個端點只寫一份契約：留一份，"
+                    "另一個目錄的範例用 <目錄>.<操作> 引用它") % (endpoint["method"], full, first[0].dirname, first[1]))
+
+
+def check_http_common(specs_dir, aggregates):
+    """http-common.yaml 的寫法；沒有這個檔案時不檢查。回傳問題的清單。"""
+    path = os.path.join(specs_dir, "http-common.yaml")
+    if not os.path.isfile(path):
+        return None
+    try:
+        doc = yaml.safe_load(read(path))
+    except yaml.YAMLError as error:
+        return ["不是合法的 YAML：%s" % str(error).splitlines()[0]]
+    problems = []
+    HttpFormat(enum_names(aggregates), None, lambda where, message: problems.append("%s：%s" % (where, message))).common(doc)
+    return problems
 
 
 VARIABLE_USE = re.compile(r"\$\{([^}]+)\}")
@@ -1981,6 +2325,7 @@ def lint(repo, specs_dir_rel, report_only, manifest_rel=DEFAULT_MANIFEST, design
             agg.check_model_references()
             for rule_id, (name, rule) in sorted(agg.rules.items()):
                 agg.check_rule(rule_id, name, rule, known_ids)
+            agg.check_unnumbered_sources(known_ids)
             check = agg.check_examples_v2 if agg.version == 2 else agg.check_examples
             agg.covered = check(known_ids, proposed_all if agg.lenient else proposed_strict)
             agg.check_vocabulary()
@@ -2001,6 +2346,9 @@ def lint(repo, specs_dir_rel, report_only, manifest_rel=DEFAULT_MANIFEST, design
     # D-147：角色看不到的欄位，單一形狀的 HTTP 契約要允許它沒有值
     check_visible_to_http(aggregates)
     check_output_http(aggregates)
+    check_http_format(aggregates)
+    check_one_contract_per_endpoint(specs_dir, aggregates)
+    common_problems = check_http_common(specs_dir, aggregates)
     # D-152、D-156：每支查詢與命令的授權範例
     role_denied_code = ctx.profile.get("role_denied_code")
     if isinstance(role_denied_code, str):
@@ -2036,6 +2384,11 @@ def lint(repo, specs_dir_rel, report_only, manifest_rel=DEFAULT_MANIFEST, design
         report.append("%s（%s）：規則 %d 條，問題 %d 個" % (agg.label, mode, len(agg.rules), len(agg.errors)))
         report.extend("  [問題] %s" % e for e in agg.errors)
         report.extend("  [列出] %s" % n for n in agg.notes)
+    if common_problems is not None:
+        failed = failed or bool(common_problems)
+        report.append("")
+        report.append("%s/http-common.yaml：問題 %d 個" % (specs_dir_rel, len(common_problems)))
+        report.extend("  [問題] %s" % problem for problem in common_problems)
     # D-116：合併衝突的標記，範圍是整個專案，不只規格
     scanned, source, markers = conflict_markers(repo)
     failed = failed or bool(markers)

@@ -118,7 +118,7 @@ rm -f /tmp/probe.txt /tmp/probe.txt.sig
 例如：
 
 ```
-tsengeagle namespaces="law-amendment" sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAA... law-amendment tsengeagle
+approver namespaces="law-amendment" sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAA... law-amendment approver
 ```
 
 - `namespaces="law-amendment"` 限制這把公鑰只能用來驗修法的簽章。
@@ -300,6 +300,7 @@ PR 上的 `law-check` 會自動重跑。通過時報告會出現「核准者：<
 - **簽的是內容。** 簽完之後，修法紀錄或任何一個律法檔案（`law+build:` 的修法還有夾帶的程式）再改一個字，簽章就失效，要回到第四節重簽。PR 上的報告會寫「簽的是另一份內容」。這就是第四節第 1 步要先等檢查與審查都結束的原因。
 - **加上核准檔不會讓簽章失效。** 內容雜湊不包含核准檔。
 - **修法 PR 一律用 merge commit 合併**（GitHub 的「Create a merge commit」）。squash 或 rebase 合併會產生新的 commit，被核准的 commit 不會進入 `main` 的歷史，合併後的 `law-check (post-merge)` 會失敗。這是刻意的：放寬這項檢查，就能用直接推送假造「核准者看過哪個 commit」。
+- **別的修法先合併，不會讓簽章失效（0.28.0）。** 兩張修法改到同一個檔案的不同位置、另一張先合併時，這一張合併後的內容會和簽章時不同。合併後的檢查會再看一步：簽章的內容原封不動地合併進來、而且合併的結果就是 git 自動合併兩邊的結果，就算通過，並在報告列出哪些檔案不同。合併時有人另外改了東西、或手動解過衝突，照舊不通過。PR 上（合併之前）的檢查不變。
 - **只把基線縮短的修改不需要核准**，也不會讓已有的簽章失效。
 - **核准者清單讀的是合併目標分支上的版本。** PR 自己把別的金鑰加進清單，不會讓那把金鑰的簽章生效。
 - **機制只能保證「有人用那把金鑰同意」，不能保證「有人看懂了」。** 第四節第 2 步的 `git diff` 不能省。

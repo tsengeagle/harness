@@ -1,0 +1,9 @@
+id: R-xx                          # 改成專案裡的下一個編號，目錄的名稱也要相同
+title: 能按的東西要用按鈕或連結
+sources: [<這次修法的裁決>]       # 例如 [D-070]；來自原則時加上 P-xx
+why: (click) 寫在 div、span、td 這類元素上，畫面上看不出來可以按，鍵盤也按不到。
+fix: 改成 <button type="button">；要換頁的用 <a>。整列可以按的表格，把名稱那一格改成連結。
+files: ["src/app/**/*.html"]   # 改成專案的目錄；samples/ 底下的路徑要跟著改。寫在 *.component.ts 裡的 template 檢查不到
+check:
+  kind: command
+  run: [python, check.py]

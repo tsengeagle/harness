@@ -1,0 +1,9 @@
+id: R-xx                          # 改成專案裡的下一個編號，目錄的名稱也要相同
+title: 服務不讀 HTTP 的輸入、不包 HTTP 的回應
+sources: [<這次修法的裁決>]       # 例如 [D-070]；來自原則時加上 P-xx
+why: 服務用了 flask 的 request 或 jsonify，就只能在 HTTP 請求裡被呼叫，排程與測試要假造請求。
+fix: 輸入由路由讀好當參數傳進來；服務回傳資料，由路由包成回應。
+files: ["app/services/**/*.py"]   # 改成專案的目錄；samples/ 底下的路徑要跟著改
+check:
+  kind: pattern
+  forbid: '^\s*from flask import .*\b(request|jsonify|session|g|Response|make_response|abort)\b|\bflask\.(request|jsonify|session)\b'

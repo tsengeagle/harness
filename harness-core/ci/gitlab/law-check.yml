@@ -1,0 +1,106 @@
+# GitLab 的 pipeline 主檔範本。用法見 harness-core/README.md「GitLab」。
+#
+# 這份檔案要放在另一個只有負責人能推送的專案，不是放在被檢查的專案。被檢查的專案把
+# Settings → CI/CD → General pipelines → CI/CD configuration file 指向它，MR 就改不了檢查。
+#
+# 被引入的 .gitlab-ci.yml 是 MR 可以改的。GitLab 會把它和這裡的同名 job 合併：這裡寫了的鍵以這裡為準，
+# 沒寫的鍵會被補上。所以 law-check 把每一個會影響結果的鍵都寫明，script 也不讀可以被覆寫的變數。
+#
+# 複製之後要改的：
+#   1. __TARGET_BRANCH__  全部換成合併的目標分支，例如 main。直接寫死，不要改成變數
+#   2. stages             換成專案自己的階段，保留 law
+#   3. tags               換成專案的 runner
+
+workflow:
+  rules:
+    # MR 的合併檢查看的是來源分支最新一次的 pipeline
+    - if: $CI_COMMIT_BRANCH
+      when: always
+    - if: $CI_COMMIT_TAG
+      when: always
+    - when: never
+
+stages: [build, test, law, deploy]
+
+include:
+  - project: $CI_PROJECT_PATH
+    ref: $CI_COMMIT_SHA
+    file: .gitlab-ci.yml
+
+# GitLab 不建立只有 .pre／.post job 的 pipeline。只改律法的 MR 可能碰不到其他 job，
+# 這個 job 讓 pipeline 一定會建立。被引入的檔案把它拿掉時，MR 不能合併（擋下，不是放行）。
+law-pipeline:
+  stage: law
+  image: alpine:3.20
+  tags: [docker]
+  needs: []
+  dependencies: []
+  rules:
+    - when: always
+  allow_failure: false
+  interruptible: true
+  timeout: 5m
+  retry: 0
+  inherit:
+    default: false
+    variables: false
+  variables:
+    GIT_STRATEGY: none
+  hooks:
+    pre_get_sources_script: []
+  services: []
+  cache: []
+  before_script: []
+  after_script: []
+  script:
+    - echo "律法的判決在 .post 的 law-check"
+
+law-check:
+  # .post：等其他 job 都結束才跑。runner 讓同時進行的 job 共用目錄時，這裡重新 clone 會清掉別人的檔案。
+  # 不寫 needs：寫了 needs: [] 就不會等。
+  stage: .post
+  image: python:3.11
+  tags: [docker]
+  dependencies: []
+  rules:
+    # 前面的 job 失敗也照樣判決，讓 MR 看得到律法的結果
+    - when: always
+  allow_failure: false
+  interruptible: false
+  timeout: 10m
+  retry: 0
+  inherit:
+    default: false
+    variables: false
+  variables:
+    GIT_STRATEGY: clone
+    GIT_DEPTH: "0"
+    GIT_SUBMODULE_STRATEGY: none
+    GIT_CHECKOUT: "true"
+  hooks:
+    pre_get_sources_script: []
+  # 被引入的檔案可以補上 parallel:matrix，用矩陣變數蓋掉上面的 GIT_STRATEGY。先寫一個只有一組的把它取代掉
+  parallel:
+    matrix:
+      - LAW_CHECK_GUARD: ["1"]
+  services: []
+  cache: []
+  before_script: []
+  after_script: []
+  script:
+    - |
+      set -eu
+      git fetch --quiet --no-tags origin +refs/heads/__TARGET_BRANCH__:refs/remotes/origin/__TARGET_BRANCH__
+      head=$(git rev-parse HEAD)
+      if [ "$(git rev-parse origin/__TARGET_BRANCH__)" = "$head" ]; then
+        # 目標分支自己的 pipeline：與推送前比對。只能事後發現，不能事前阻擋
+        base=$(git rev-parse HEAD~1)
+      else
+        base=$(git rev-parse origin/__TARGET_BRANCH__)
+      fi
+      # 判決程式與清冊都取自目標分支，不執行 MR 帶來的任何程式
+      if ! git show "$base:harness-core/law_check.py" > /tmp/law-check.py; then
+        echo "修法檢查：無法評估 — $base 上沒有 harness-core/law_check.py。無法評估不算通過。"
+        exit 2
+      fi
+      python3 -I /tmp/law-check.py --base "$base" --head "$head"

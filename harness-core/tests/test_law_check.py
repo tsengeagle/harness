@@ -5,9 +5,12 @@
 
 執行：python3 -m unittest discover -s harness-core/tests -v
 """
+import atexit
 import importlib.util
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -64,20 +67,76 @@ def temporary_directory():
     return tempfile.TemporaryDirectory()
 
 
+_PREPARED = {}          # 名稱 → (存放的目錄, {資料夾的代號: 存起來的複本}, 準備時留下的值)
+_PREPARED_ROOT = []     # 這次執行放複本的暫存目錄（結束時清掉）
+
+
+def prepared(name, folders, build):
+    """共同的準備只做一次，之後每個測試拿一份複本。
+
+    每個測試都從頭建 repo 要啟動十幾次 git，在 Windows 上一次約 0.1 秒，幾百個測試加起來好幾分鐘。
+    第一次：執行 build()（照原本的步驟，在 folders 列的目錄裡做），把這些目錄各存一份。
+    之後：把目錄清空、換成存起來的那一份，不執行 build()。
+    回傳 build() 回傳的值（例如 commit 的編號）；複本和原本的內容完全相同，所以這些值也適用。
+    目錄裡不可以記著自己的絕對路徑；有的話（例如遠端的位置）由呼叫的地方在還原之後改掉。
+    """
+    if name not in _PREPARED:
+        values = build()
+        if not _PREPARED_ROOT:
+            _PREPARED_ROOT.append(temporary_directory())
+            atexit.register(_PREPARED_ROOT[0].cleanup)
+        kept = {}
+        for label, folder in folders.items():
+            kept[label] = os.path.join(_PREPARED_ROOT[0].name, name, label)
+            shutil.copytree(folder, kept[label], symlinks=True)
+        _PREPARED[name] = (kept, values)
+        return values
+    kept, values = _PREPARED[name]
+    for label, folder in folders.items():
+        for entry in os.listdir(folder):
+            full = os.path.join(folder, entry)
+            if os.path.isdir(full) and not os.path.islink(full):
+                shutil.rmtree(full, onerror=_writable_then_retry)
+            else:
+                os.remove(full)
+        shutil.copytree(kept[label], folder, symlinks=True, dirs_exist_ok=True)
+    return values
+
+
+def _writable_then_retry(function, path, _):
+    """Windows 上 .git 裡的物件是唯讀的，要先改成可寫才刪得掉。"""
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+
 class RepoCase(unittest.TestCase):
     """共用的準備工作：一個暫存的 git repo，base 在 main，修改在 change 分支。"""
 
     def setUp(self):
         self.tmp = temporary_directory()
         self.repo = self.tmp.name
+        self.base = prepared("repo", {"repo": self.repo}, self.prepare_repo)
+
+    def prepare_repo(self):
         self.git("init", "-q", "-b", "main")
         self.git("config", "core.autocrlf", "false")    # Windows 的 git 預設會轉換換行
         self.git("config", "user.email", "test@example.invalid")
         self.git("config", "user.name", "test")
         self.git("config", "commit.gpgsign", "false")
         self.write(BASE_FILES)
-        self.base = self.commit("base")
+        base = self.commit("base")
         self.git("checkout", "-q", "-b", "change")
+        return base
+
+    def new_base(self, name, files, message):
+        """在 main 上再加一個提交當 base，回到 change。這也是共同的準備：同一個 name 只做一次。"""
+        def build():
+            self.git("checkout", "-q", "main")
+            self.write(files)
+            base = self.commit(message)
+            self.git("checkout", "-q", "-B", "change")
+            return base
+        self.base = prepared(name, {"repo": self.repo}, build)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -107,6 +166,63 @@ class RepoCase(unittest.TestCase):
         head = self.commit(message)
         passed, report = check.evaluate(self.repo, self.base, head)
         return passed, "\n".join(report)
+
+
+class PreparedTest(unittest.TestCase):
+    """共同的準備只做一次：之後拿到的是複本，內容和第一次相同，改了也不會影響下一個測試。"""
+
+    def folder(self):
+        tmp = temporary_directory()
+        self.addCleanup(tmp.cleanup)
+        return tmp.name
+
+    def prepare(self, name, folder, calls):
+        def build():
+            calls.append(folder)
+            os.makedirs(os.path.join(folder, "deep"))
+            for rel, text in (("a.txt", "one\n"), ("deep/b.txt", "two\n")):
+                with open(os.path.join(folder, rel), "w", encoding="utf-8") as f:
+                    f.write(text)
+            os.chmod(os.path.join(folder, "a.txt"), stat.S_IREAD)       # 像 .git 裡唯讀的物件
+            return {"value": 42}
+        return prepared(name, {"work": folder}, build)
+
+    def test_build_runs_once_and_later_callers_get_a_copy(self):
+        name, calls = "prepared-test-%s" % self.id(), []
+        first, second = self.folder(), self.folder()
+        self.assertEqual({"value": 42}, self.prepare(name, first, calls))
+        with open(os.path.join(second, "stale.txt"), "w", encoding="utf-8") as f:
+            f.write("留在目錄裡的舊東西\n")
+        self.assertEqual({"value": 42}, self.prepare(name, second, calls))
+        self.assertEqual([first], calls)
+        self.assertEqual(["a.txt", "deep"], sorted(os.listdir(second)))
+        with open(os.path.join(second, "deep", "b.txt"), encoding="utf-8") as f:
+            self.assertEqual("two\n", f.read())
+
+    def test_changing_a_copy_does_not_change_the_next_copy(self):
+        name, calls = "prepared-test-%s" % self.id(), []
+        first, second, third = self.folder(), self.folder(), self.folder()
+        self.prepare(name, first, calls)
+        with open(os.path.join(first, "deep", "b.txt"), "w", encoding="utf-8") as f:
+            f.write("第一個測試改的\n")
+        self.prepare(name, second, calls)
+        os.remove(os.path.join(second, "deep", "b.txt"))
+        self.prepare(name, third, calls)
+        with open(os.path.join(third, "deep", "b.txt"), encoding="utf-8") as f:
+            self.assertEqual("two\n", f.read())
+
+    def test_each_repo_test_starts_from_the_same_commit_in_its_own_folder(self):
+        one, two = RepoCase("git"), RepoCase("git")
+        for case in (one, two):
+            case.setUp()
+            self.addCleanup(case.tearDown)
+        self.assertNotEqual(one.repo, two.repo)
+        self.assertEqual(one.base, two.base)
+        self.assertEqual(one.base, one.git("rev-parse", "main").strip())
+        one.write({"src/App.java": "class App { int changed; }\n"})
+        one.commit("only in the first")
+        self.assertEqual("", two.git("status", "--porcelain"))
+        self.assertEqual(two.base, two.git("rev-parse", "HEAD").strip())
 
 
 class LawCheckTest(RepoCase):
@@ -418,14 +534,20 @@ law/allowed_signers    gate
     def setUp(self):
         super().setUp()
         self.keys = temporary_directory()
-        self.owner_key = self.new_key("owner")
-        self.intruder_key = self.new_key("intruder")
+        self.owner_key = os.path.join(self.keys.name, "owner")
+        self.intruder_key = os.path.join(self.keys.name, "intruder")
+        self.base = prepared("approval", {"repo": self.repo, "keys": self.keys.name}, self.prepare_approval)
+
+    def prepare_approval(self):
+        self.new_key("owner")
+        self.new_key("intruder")
         # base：清冊要求簽章，核准者只有 owner
         self.git("checkout", "-q", "main")
         self.write({"law/manifest.txt": self.SIGNED_MANIFEST,
                     "law/allowed_signers": self.allowed_line("owner", self.owner_key)})
-        self.base = self.commit("base that requires signed approval")
+        base = self.commit("base that requires signed approval")
         self.git("checkout", "-q", "-B", "change")
+        return base
 
     def tearDown(self):
         self.keys.cleanup()
@@ -730,6 +852,83 @@ law/allowed_signers    gate
         passed, report = check.evaluate(self.repo, self.base, merged)
         self.assertTrue(passed, "\n".join(report))
 
+    # 合併之後、別的修改先合併
+    LONG_RULE = "class Rule {\n" + "".join("  int field%d;\n" % n for n in range(1, 21)) + "}\n"
+
+    def two_amendments(self, mine="  int field20 = 2;\n", theirs="  int field1 = 1;\n"):
+        """base 有一個 20 行的律法檔。change 改最後一行並簽章；目標分支先合併了改第一行的修改。回傳目標分支的 commit。"""
+        self.git("checkout", "-q", "main")
+        self.write({"rules/Rule.java": self.LONG_RULE})
+        self.base = self.commit("base with a long rule")
+        self.git("checkout", "-q", "-B", "change")
+        self.amend({"rules/Rule.java": self.LONG_RULE.replace("  int field20;\n", mine)})
+        self.approve()
+        self.git("checkout", "-q", "-b", "target", self.base)
+        self.write({"rules/Rule.java": self.LONG_RULE.replace("  int field1;\n", theirs)})
+        return self.commit("another amendment merged first")
+
+    def test_another_change_merged_first_keeps_the_approval_valid_after_merging(self):
+        target = self.two_amendments()
+        self.git("merge", "-q", "--no-ff", "-m", "merge the amendment", "change")
+        merged = self.git("rev-parse", "HEAD").strip()
+        passed, report = check.evaluate(self.repo, target, merged)
+        text = "\n".join(report)
+        self.assertTrue(passed, text)
+        self.assertIn("合併之後有 1 個檔案和簽章時不同，原因是目標分支先合併了別的修改", text)
+        self.assertIn("  - rules/Rule.java", text)
+        self.assertIn("簽章時的內容雜湊：sha256:", text)
+
+    def test_the_amendment_branch_itself_still_needs_the_exact_digest(self):
+        # 合併之前（PR 上）的檢查不變：修法分支自己把目標分支合併進來，簽章就失效
+        target = self.two_amendments()
+        self.git("checkout", "-q", "change")
+        self.git("merge", "-q", "--no-ff", "-m", "merge target into the amendment", "target")
+        passed, report = check.evaluate(self.repo, target, self.git("rev-parse", "HEAD").strip())
+        self.assertFalse(passed, "\n".join(report))
+        self.assertIn("簽的是另一份內容", "\n".join(report))
+
+    def test_a_merge_that_changes_law_by_hand_fails(self):
+        target = self.two_amendments()
+        self.git("merge", "-q", "--no-ff", "--no-commit", "change")
+        with open(os.path.join(self.repo, "rules/Rule.java"), encoding="utf-8") as f:
+            content = f.read()
+        self.write({"rules/Rule.java": content.replace("  int field10;\n", "  int field10 = 10;\n")})
+        merged = self.commit("merge the amendment and sneak in a change")
+        passed, report = check.evaluate(self.repo, target, merged)
+        text = "\n".join(report)
+        self.assertFalse(passed, text)
+        self.assertIn("合併的結果和自動合併不同", text)
+
+    def test_a_conflict_resolved_by_hand_fails(self):
+        self.two_amendments()
+        with open(os.path.join(self.repo, "rules/Rule.java"), encoding="utf-8") as f:
+            content = f.read()
+        self.write({"rules/Rule.java": content.replace("  int field20;\n", "  int field20 = 3;\n")})
+        target = self.commit("the other amendment also changed the same line")
+        result = subprocess.run(["git", "-C", self.repo, "merge", "-q", "--no-ff", "--no-commit", "change"],
+                                capture_output=True)
+        self.assertNotEqual(0, result.returncode)
+        self.write({"rules/Rule.java": self.LONG_RULE.replace("  int field1;\n", "  int field1 = 1;\n")
+                    .replace("  int field20;\n", "  int field20 = 2;\n")})
+        merged = self.commit("merge the amendment, conflict resolved by hand")
+        passed, report = check.evaluate(self.repo, target, merged)
+        text = "\n".join(report)
+        self.assertFalse(passed, text)
+        self.assertIn("合併的結果和自動合併不同", text)
+
+    def test_a_law_change_pushed_after_approval_still_fails_after_merging(self):
+        target = self.two_amendments()
+        self.git("checkout", "-q", "change")
+        self.write({"rules/Rule.java": self.LONG_RULE.replace("  int field20;\n", "  int field20 = 99;\n")})
+        self.commit("change the law after approval")
+        self.git("checkout", "-q", "target")
+        self.git("merge", "-q", "--no-ff", "-m", "merge the amendment", "change")
+        merged = self.git("rev-parse", "HEAD").strip()
+        passed, report = check.evaluate(self.repo, target, merged)
+        text = "\n".join(report)
+        self.assertFalse(passed, text)
+        self.assertNotIn("原因是目標分支先合併了別的修改", text)
+
     def test_squash_merge_fails_after_merging_and_says_why(self):
         # squash 產生新的 commit：內容相同，但被核准的 commit 不在目標分支的歷史裡
         self.amend()
@@ -970,8 +1169,7 @@ class CoverageTest(RepoCase):
 
     def setUp(self):
         super().setUp()
-        self.git("checkout", "-q", "main")
-        self.write({
+        self.new_base("coverage", {
             "law/manifest.txt": COVERAGE_MANIFEST,
             "law/coverage.txt": COVERAGE,
             "specs/project/rules.yaml": "rules: []\n",
@@ -979,9 +1177,7 @@ class CoverageTest(RepoCase):
             "src/domain/case/Case.java": "class Case {}\n",
             "src/api/ProjectApi.java": "class ProjectApi {}\n",
             "src/infra/Db.java": "class Db {}\n",
-        })
-        self.base = self.commit("coverage base")
-        self.git("checkout", "-q", "-B", "change")
+        }, "coverage base")
 
     def test_change_in_a_legislated_area_passes_without_reminder(self):
         passed, report = self.judge({"src/domain/project/Project.java": "class Project { int x; }\n"})
@@ -1154,15 +1350,253 @@ BUILD_RULING_LOG = """\
 """
 
 
+class RulingNumberTest(RepoCase):
+    """0.14.0：一個裁決編號只能代表一個決定。"""
+
+    LOG = "docs/decision-log.md"
+    MINE = BASE_FILES[LOG] + "\n## D-002 — 我的\n\n內容\n"
+
+    def amend(self, log):
+        return self.judge({self.LOG: log, **dict([record(decision="D-002", paths=("docs/decision-log.md",))])})
+
+    def advance_main(self, log):
+        self.git("checkout", "-q", "main")
+        self.write({self.LOG: log})
+        self.base = self.commit("別人的修法先合併")
+        self.git("checkout", "-q", "change")
+
+    def test_new_number_passes(self):
+        passed, report = self.amend(self.MINE)
+        self.assertTrue(passed, report)
+        self.assertIn("[通過] 裁決編號沒有重複", report)
+        self.assertIn("[通過] 新增的裁決編號還沒有人用", report)
+
+    def test_same_number_twice_fails(self):
+        passed, report = self.amend(self.MINE + "\n## D-002 — 別人的\n\n內容\n")
+        self.assertFalse(passed, report)
+        self.assertIn("[未通過] 裁決編號沒有重複", report)
+        self.assertIn("D-002", report)
+
+    def test_number_taken_on_the_target_after_branching_fails(self):
+        self.advance_main(BASE_FILES[self.LOG] + "\n## D-002 — 別人的\n\n內容\n")
+        passed, report = self.amend(self.MINE)
+        self.assertFalse(passed, report)
+        self.assertIn("[未通過] 新增的裁決編號還沒有人用", report)
+        self.assertIn("— 別人的", report)
+
+    def test_target_advancing_with_another_number_passes(self):
+        self.advance_main(BASE_FILES[self.LOG] + "\n## D-003 — 別人的\n\n內容\n")
+        passed, report = self.amend(self.MINE)
+        self.assertTrue(passed, report)
+
+    def test_duplicates_already_on_the_target_do_not_block(self):
+        doubled = BASE_FILES[self.LOG] + "\n## D-001 — 舊的重複\n\n內容\n"
+        self.git("checkout", "-q", "main")
+        self.write({self.LOG: doubled})
+        self.base = self.commit("早就重複")
+        self.git("checkout", "-q", "-B", "change")
+        passed, report = self.amend(doubled + "\n## D-002 — 我的\n\n內容\n")
+        self.assertTrue(passed, report)
+
+    def test_headings_inside_a_ruling_are_not_rulings(self):
+        passed, report = self.amend(self.MINE + "\n### D-001 的補充\n\n內容\n")
+        self.assertTrue(passed, report)
+
+    def test_not_checked_when_the_log_is_untouched(self):
+        passed, report = self.judge({"src/App.java": "class App { int x; }\n"})
+        self.assertTrue(passed, report)
+        self.assertNotIn("裁決編號", report)
+
+    def test_checked_even_when_the_log_is_not_law(self):
+        """決策紀錄沒有列為律法的專案，修改它是建構 PR，照樣檢查。"""
+        self.git("checkout", "-q", "main")
+        self.write({"law/manifest.txt": MANIFEST.replace("docs/decision-log.md   ruling\n", "")})
+        self.base = self.commit("決策紀錄不是律法")
+        self.git("checkout", "-q", "-B", "change")
+        passed, report = self.judge({self.LOG: self.MINE + "\n## D-002 — 別人的\n"})
+        self.assertFalse(passed, report)
+        self.assertIn("建構 PR", report)
+
+
+class RegisterFolderTest(RepoCase):
+    """0.26.0：登記檔也照裁決分開（<登記檔>.d/D-<編號>.txt）。舊的登記檔只能刪，新的登記寫在自己那筆裁決的檔案。"""
+
+    def setUp(self):
+        super().setUp()
+        self.new_base("register-folder", {"law/manifest.txt": MANIFEST + "baseline.d/            baseline\n",
+                                          "baseline.d/D-001.txt": "violation-x\nviolation-y\n"}, "登記檔分開")
+
+    def amend(self, files, decision="D-001"):
+        return self.judge({**files, **dict([record(decision=decision, paths=("baseline.d/", "baseline.txt"))])})
+
+    def test_a_new_register_in_its_own_file_passes(self):
+        passed, report = self.amend({"baseline.d/D-001.txt": "violation-x\nviolation-y\nviolation-z\n"})
+        self.assertTrue(passed, report)
+
+    def test_another_amendment_merging_first_does_not_touch_mine(self):
+        self.git("checkout", "-q", "main")
+        self.write({"baseline.d/D-003.txt": "violation-other\n"})
+        self.base = self.commit("別人的修法先合併")
+        self.git("checkout", "-q", "change")
+        passed, report = self.amend({"baseline.d/D-001.txt": "violation-x\nviolation-y\nviolation-z\n"})
+        self.assertTrue(passed, report)
+
+    def test_a_build_cannot_add_a_register(self):
+        for files in ({"baseline.d/D-002.txt": "violation-new\n"},
+                      {"baseline.d/D-001.txt": "violation-x\nviolation-y\nviolation-new\n"}):
+            self.git("checkout", "-q", "-B", "change", "main")
+            passed, report = self.judge(files)
+            self.assertFalse(passed, report)
+            self.assertIn("[未通過] 登記只能刪　— %s：建構不能新增登記" % list(files)[0], report)
+
+    def test_a_build_can_delete_lines_and_the_whole_file(self):
+        passed, report = self.judge({"baseline.d/D-001.txt": "violation-x\n", "src/App.java": "class App { int x; }\n"})
+        self.assertTrue(passed, report)
+        self.assertIn("免修法的基線修改", report)
+        self.git("checkout", "-q", "-B", "change", "main")
+        passed, report = self.judge({"baseline.d/D-001.txt": None, "src/App.java": "class App { int x; }\n"})
+        self.assertTrue(passed, report)
+        self.assertIn("建構 PR", report)
+
+    def test_deleting_the_old_register_file_still_needs_an_amendment(self):
+        passed, report = self.judge({"baseline.txt": None})
+        self.assertFalse(passed, report)
+
+    def test_the_old_register_file_is_frozen(self):
+        passed, report = self.amend({"baseline.txt": BASE_FILES["baseline.txt"] + "violation-new\n"})
+        self.assertFalse(passed, report)
+        self.assertIn("[未通過] 新的登記寫在登記的目錄　— baseline.txt 已經凍結，只能刪。請寫在 baseline.d/D-001.txt", report)
+
+    def test_the_file_is_named_after_this_ruling(self):
+        passed, report = self.amend({"baseline.d/D-009.txt": "violation-new\n"})
+        self.assertFalse(passed, report)
+        self.assertIn("[未通過] 登記檔的檔名是這次的裁決　— baseline.d/D-009.txt：這次的裁決是 D-001", report)
+
+    def test_without_the_folder_in_the_manifest_nothing_changes(self):
+        self.git("checkout", "-q", "main")
+        self.write({"law/manifest.txt": MANIFEST})
+        self.base = self.commit("沒有分開")
+        self.git("checkout", "-q", "-B", "change")
+        passed, report = self.judge({"baseline.txt": BASE_FILES["baseline.txt"] + "violation-new\n",
+                                     **dict([record(paths=("baseline.txt",))])})
+        self.assertTrue(passed, report)
+
+
+class RulingFolderTest(RepoCase):
+    """0.25.0：一筆裁決一個檔案（@decision-dir）。兩張修法各加各的檔案，不會改到同一個地方。"""
+
+    LOG = "docs/decision-log.md"
+    DIR = "law/decisions/"
+
+    def setUp(self):
+        super().setUp()
+        self.new_base("ruling-folder", {"law/manifest.txt": MANIFEST + "@decision-dir law/decisions/\n"},
+                      "裁決改成一筆一個檔案")
+
+    @staticmethod
+    def ruling(number, title="我的", status="accepted"):
+        return "## %s — %s\n\n### Status\n\n`%s`\n\n內容\n" % (number, title, status)
+
+    def amend(self, files, decision="D-002"):
+        return self.judge({**files, **dict([record(decision=decision, paths=("law/decisions/", self.LOG))])})
+
+    def advance_main(self, files):
+        self.git("checkout", "-q", "main")
+        self.write(files)
+        self.base = self.commit("別人的修法先合併")
+        self.git("checkout", "-q", "change")
+
+    def test_a_ruling_in_its_own_file_passes(self):
+        passed, report = self.amend({self.DIR + "D-002.md": self.ruling("D-002")})
+        self.assertTrue(passed, report)
+        for name in ("裁決編號沒有重複", "新增的裁決編號還沒有人用", "新的裁決寫在裁決的目錄", "裁決的檔名與編號一致",
+                     "紀錄指向的裁決存在"):
+            self.assertIn("[通過] " + name, report)
+
+    def test_another_amendment_merging_first_does_not_touch_mine(self):
+        """別人的裁決先合併：兩邊加的是不同的檔案，這一張照樣通過。"""
+        self.advance_main({self.DIR + "D-003.md": self.ruling("D-003", "別人的")})
+        passed, report = self.amend({self.DIR + "D-002.md": self.ruling("D-002")})
+        self.assertTrue(passed, report)
+
+    def test_a_new_ruling_in_the_frozen_log_fails(self):
+        passed, report = self.amend({self.LOG: BASE_FILES[self.LOG] + "\n## D-002 — 我的\n\n內容\n"})
+        self.assertFalse(passed, report)
+        self.assertIn("[未通過] 新的裁決寫在裁決的目錄　— D-002 加在 docs/decision-log.md（已經凍結）。"
+                      "請改寫成 law/decisions/D-002.md", report)
+
+    def test_editing_an_old_ruling_in_the_log_is_still_allowed(self):
+        passed, report = self.amend({self.LOG: BASE_FILES[self.LOG].replace("內容", "內容（補充）"),
+                                     self.DIR + "D-002.md": self.ruling("D-002")})
+        self.assertTrue(passed, report)
+
+    def test_the_same_number_in_the_log_and_the_folder_fails(self):
+        passed, report = self.amend({self.DIR + "D-001.md": self.ruling("D-001")}, decision="D-001")
+        self.assertFalse(passed, report)
+        self.assertIn("[未通過] 裁決編號沒有重複　— 出現兩次以上：D-001（docs/decision-log.md、law/decisions/D-001.md）", report)
+
+    def test_file_name_and_number_must_agree(self):
+        passed, report = self.amend({self.DIR + "D-002.md": self.ruling("D-003")}, decision="D-003")
+        self.assertFalse(passed, report)
+        self.assertIn("[未通過] 裁決的檔名與編號一致　— law/decisions/D-002.md 裡面寫的是 D-003", report)
+
+    def test_one_file_holds_one_ruling(self):
+        passed, report = self.amend({self.DIR + "D-002.md": self.ruling("D-002") + "\n" + self.ruling("D-003")})
+        self.assertFalse(passed, report)
+        self.assertIn("law/decisions/D-002.md 裡面寫的是 D-002、D-003", report)
+
+    def test_number_taken_on_the_target_after_branching_fails(self):
+        self.advance_main({self.DIR + "D-002.md": self.ruling("D-002", "別人的")})
+        passed, report = self.amend({self.DIR + "D-002.md": self.ruling("D-002")})
+        self.assertFalse(passed, report)
+        self.assertIn("[未通過] 新增的裁決編號還沒有人用", report)
+        self.assertIn("— 別人的", report)
+
+    def test_record_must_point_to_a_ruling_that_exists_somewhere(self):
+        passed, report = self.amend({self.DIR + "D-002.md": self.ruling("D-002")}, decision="D-009")
+        self.assertFalse(passed, report)
+        self.assertIn("[未通過] 紀錄指向的裁決存在　— D-009 在 docs/decision-log.md、law/decisions/", report)
+
+    def test_other_files_in_the_folder_are_not_rulings(self):
+        passed, report = self.amend({self.DIR + "D-002.md": self.ruling("D-002"), self.DIR + "README.md": "## D-001 說明\n"})
+        self.assertTrue(passed, report)
+
+    def test_folder_without_a_log_is_not_evaluated(self):
+        self.git("checkout", "-q", "main")
+        self.write({"law/manifest.txt": MANIFEST.replace("@decision-log docs/decision-log.md\n", "@decision-dir law/decisions/\n")})
+        self.base = self.commit("沒有決策紀錄")
+        self.git("checkout", "-q", "-B", "change")
+        with self.assertRaises(check.NotEvaluated):
+            self.judge({"src/App.java": "class App { int x; }\n"})
+
+    def test_build_ruling_reads_the_folder_on_base(self):
+        """建構依據的裁決在目錄裡：在 base 生效就通過；狀態不是生效中、或還沒合併，不通過。"""
+        self.git("checkout", "-q", "main")
+        self.write({"law/manifest.txt": BUILD_RULING_MANIFEST + "@decision-dir law/decisions/\n",
+                    self.LOG: BUILD_RULING_LOG,
+                    self.DIR + "D-005.md": self.ruling("D-005"),
+                    self.DIR + "D-006.md": self.ruling("D-006", status="superseded")})
+        self.base = self.commit("build-ruling base")
+        for subject, passes, text in (("build: D-005 目錄裡的裁決", True, "[通過] 宣告的裁決已在 base 生效"),
+                                      ("build: D-001 舊紀錄裡的裁決", True, "[通過] 宣告的裁決已在 base 生效"),
+                                      ("build: D-006 被取代的", False, "D-006 的狀態是 superseded"),
+                                      ("build: D-007 還沒合併", False, "D-007 不在 base 的 docs/decision-log.md、law/decisions/")):
+            self.git("checkout", "-q", "-B", "change", "main")
+            self.write({"src/App.java": "class App { int x; }\n"})
+            head = self.commit(subject)
+            passed, report = check.evaluate(self.repo, self.base, head)
+            report = "\n".join(report)
+            self.assertEqual(passes, passed, report)
+            self.assertIn(text, report)
+
+
 class BuildRulingTest(RepoCase):
     """建構 PR 要宣告依據的裁決，而且裁決已經在 base 生效。"""
 
     def setUp(self):
         super().setUp()
-        self.git("checkout", "-q", "main")
-        self.write({"law/manifest.txt": BUILD_RULING_MANIFEST, "docs/decision-log.md": BUILD_RULING_LOG})
-        self.base = self.commit("build-ruling base")
-        self.git("checkout", "-q", "-B", "change")
+        self.new_base("build-ruling", {"law/manifest.txt": BUILD_RULING_MANIFEST,
+                                       "docs/decision-log.md": BUILD_RULING_LOG}, "build-ruling base")
 
     def change(self, message, files=None):
         self.write(files if files is not None else {"src/App.java": "class App { int x; }\n"})

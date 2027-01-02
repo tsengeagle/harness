@@ -1,0 +1,55 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { folder: harness-core/tests, module: test_law_check }
+          - { folder: harness-core/tests, module: test_law_sign }
+          - { folder: harness-core/tests, module: test_spec_lint }
+          - { folder: harness-core/tests, module: test_gitlab_template }
+          - { folder: harness-core/tests, module: test_pytest_gate }
+          - { folder: harness-core/tests, module: test_rule_check }
+          - { folder: harness-core/tests, module: test_principle_check }
+          - { folder: harness-core/tests, module: test_spec_runner }
+          - { folder: harness-core/tests, module: test_apidoc }
+          - { folder: tools/tests, module: discover }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install --quiet pyyaml pytest flask
+      - run: python -m unittest ${{ matrix.module }}
+        working-directory: ${{ matrix.folder }}
+
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        js-yaml: ["3.14.1", "4.1.0"]
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: "18" }
+      - run: npm install --prefix /tmp/deps --no-audit --no-fund --loglevel=error js-yaml@${{ matrix.js-yaml }} typescript@4.7.4
+      - run: node --test harness-core/manual/manual.test.js
+      - run: node --test harness-core/contract/
+        env: { NODE_PATH: /tmp/deps/node_modules }
+      - run: node --test harness-core/ui-rules/ui-rules.test.js
+        env: { NODE_PATH: /tmp/deps/node_modules }

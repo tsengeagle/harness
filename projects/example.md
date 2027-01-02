@@ -2,7 +2,7 @@
 
 流程看 [harness 說明書](../handbook.md)，這一頁只寫專案自己的部分。內容改寫自實際的專案，名稱已經換掉。
 
-更新日期：2026-12-29
+更新日期：2027-01-02
 
 ## 1. repo 與分支
 
@@ -30,7 +30,12 @@
 | 裁決紀錄 | `law/decision-log.md` | `law/decision-log.md` |
 | 規格 | `specs/` | `specs-ui/`、`manual/` |
 | 執行器與守護測試 | `tests/acceptance/`、`tests/test_*_guards.py` | `*.ui-rules.spec.ts`、`e2e/*-manual.spec.ts` |
+| 結束前的檢查 | `law/preflight.yaml` | `law/preflight.yaml` |
+| 設計的原則、harness 的方向 | `law/principles/` | `law/principles/` |
+| 程式寫法的規則 | `law/rules/` | `law/rules/` |
 | 已知失敗的登記 | `tests/acceptance/known-failures.txt`、`ci/known-failures.txt` | `specs-ui/known-failures.txt`、`manual/known-failures.txt` |
+
+漏網紀錄在 `docs` 的 `harness-escapes.yaml`，不是律法。回應的裁決寫在前後端各自的裁決紀錄。
 
 ## 4. 指令
 
@@ -38,12 +43,14 @@
 
 | 要做的事 | 指令或文件 |
 |---|---|
+| 結束前的檢查（推送之前、回報之前） | `python <harness>/tools/preflight.py --repo . [--fast]`。要跑哪些寫在各 repo 的 `law/preflight.yaml` |
 | 取裁決編號、推送前檢查 | `python <harness>/tools/ruling_id.py next` 或 `check`，加上 `--repo . --base origin/<目標分支>` |
 | 檢查後端規格 | `python -I harness-core/spec_lint.py --repo . --specs specs --manifest law/manifest.txt` |
 | 執行後端範例 | `python -m pytest tests/acceptance` |
 | 檢查畫面規則有沒有同步 | `node tools/ui-rules/generate.js --check` |
 | 檢查手冊與說明書 | `node tools/manual/manual-cli.js check` |
 | 執行前端測試 | `npm test -- --watch=false` |
+| 找會跟著日期到期的測試（後端） | `python <harness>/tools/time_travel.py --repo . -- python -m pytest` |
 | 律法檢查 | `python harness-core/law_check.py --base origin/<目標分支> --head HEAD` |
 | 簽章 | 看 `harness-core/APPROVING.md` |
 
@@ -69,7 +76,6 @@
 
 ## 8. 還沒有的
 
-- 在 CI 檢查裁決編號。現在只有推送前的工具。
-- 集中的漏網紀錄，現在寫在各個裁決裡。
 - 前後端欄位的自動比對。
-- 程式寫法的規則。
+- 前端沒有用契約工具。
+- `docs` 沒有 CI，那裡的文件要手動檢查。

@@ -4,7 +4,7 @@
 
 - 這裡寫的是版本 2（`spec_version: 2`），新專案一律用它。版本 1 只為了舊專案保留，不再說明。
 - 格式由 `spec_lint.py` 檢查。說明和程式不一致時，以程式為準，並修正這份說明。
-- 完整而且檢查得過的例子：[圖書館借書](https://github.com/tsengeagle/harness/tree/main/examples/library)。先看它，再查這份說明。
+- 完整而且檢查得過的例子：harness repo 的 `examples/library`（圖書館借書）。先看它，再查這份說明。
 
 **檢查通過只代表寫法正確、每條規則都有交代。** 規則對不對，要由負責人看；程式符不符合，要由執行器執行範例。
 
@@ -56,7 +56,7 @@ specs/
 | `{ design_decision: DD-03 }` | 設計決策。執行時要用 `--design-docs` 指定目錄 |
 | `{ example: EX-018 }`、`{ scenario: TS-001 }` | 既有的測試文件。執行時要用 `--testing-docs` 指定目錄 |
 
-**檢查程式只核對有 `id` 的規則。** 屬性、列舉、錯誤代碼、輸入與輸出的欄位也可以寫 `status` 與 `source`，但沒寫或指向不存在的裁決都不會被發現，要靠人看。
+屬性、列舉、錯誤代碼、輸入的欄位這類沒有 `id` 的項目，可以不寫 `status` 與 `source`；**寫了就會核對**，指向不存在的裁決會被擋下。沒寫的不會提醒，要靠人看。
 
 ## 3. `model.yaml` 與 `usecases.yaml`
 
@@ -222,20 +222,66 @@ not_covered:
 
 ## 5. `http.yaml` 與 `http-common.yaml`
 
+每個 API 成功時回應的形狀。`spec_lint.py` 檢查寫法；**實際的回應符不符合，由專案的執行器比對。**
+
 ```yaml
 endpoints:
   - usecase: GetLoan
     method: GET
     path: "/loans/{loanId}"
-    success: { status: 200, data: { bookId: id, reader: id, status: enum LoanStatus } }
+    success:
+      status: 200
+      data: { bookId: id, reader: id, status: enum LoanStatus, "returnedAt?": "datetime?" }
 ```
 
-- `data` 第一層的欄位要和操作的輸出相同。名稱不同時寫 `output_names: { API 的欄位: 操作的欄位 }`；`data` 直接是清單時寫 `output_from: <清單欄位>`。
-- 沒有輸出寫 `'null'`。可以沒有值的欄位在型別後面加 `?`，並加引號：`"text?"`。
-- 一個端點有幾種形狀時，用 `variants`（每項有 `name`、`data`）取代 `data`。
-- 錯誤不用逐個寫：`http-common.yaml` 的 `status_by_category` 把錯誤分類對到狀態碼，`transport_codes` 列出不屬於任何操作的錯誤，例如沒有登入。
+### 形狀
 
-`spec_lint.py` 只核對 `http.yaml` 的欄位和操作的輸出。**實際的回應符不符合，要由專案的執行器比對。**
+對應表是物件，欄位以外的不能多。只有一個元素的清單是陣列，元素是每一項的形狀。其他的值是下面其中一種：
+
+| 寫法 | 意思 |
+|---|---|
+| `id`、`text`、`int`、`decimal`、`boolean`、`datetime` | 型別。`id` 不能是空的；`datetime` 是帶時區的 ISO 8601 |
+| `zh` | 給人看的文字，一定要有中文 |
+| `object` | 任意內容的物件。代表這一塊的形狀還沒有立法，檢查會列出有幾處 |
+| `enum LoanStatus` | 同目錄 `model.yaml` 的列舉 |
+| `enum loan.LoanStatus` | 別的目錄的列舉。不同目錄可以有同名、值不同的列舉 |
+| `literal OK` | 固定的值，後面整段就是那個值 |
+| `'null'`、`'true'`、`'false'` | 一定是這個值。要加引號，不然 YAML 會當成別的東西 |
+| 結尾加 `?`，例如 `"text?"` | 值可以是 null。要加引號 |
+| 欄位名稱結尾加 `?`，例如 `"returnedAt?"` | 可以沒有這個欄位，或值是 null |
+
+不認得的字是錯誤，不會當成固定的值。
+
+### 端點
+
+| 欄位 | 內容 |
+|---|---|
+| `usecase`、`method`、`path` | 對到 `usecases.yaml` 的操作。`path` 不含路徑的前綴 |
+| `success.status` | 成功時的狀態碼 |
+| `success.data` | 形狀。沒有輸出寫 `'null'` |
+| `success.variants` | 取代 `data`：一個端點有幾種形狀時，至少兩項，每項有 `name` 與 `data` |
+| `success.file` | 成功時回應是檔案。可以寫 `{ media_type: text/csv }` |
+| `success.redirect: true` | 成功時轉到別的網址 |
+| `transition: D-012` | 寫在 `success` 或某一種形狀：這個裁決的過渡期間，新舊形狀並存 |
+| `output_names` | `data` 第一層的欄位和操作的輸出名稱不同時：`{ API 的欄位: 操作的欄位 }` |
+| `output_from` | `data` 直接是清單時：它是操作的哪一個清單欄位 |
+| `envelope` | 這個端點自己的回應外殼 |
+
+`data` 第一層的欄位要和操作的輸出相同。
+
+**一個端點只寫一份契約。** 同一個方法與完整路徑（前綴加上 `path`，路徑參數的名稱不算），在全部的 `http.yaml` 裡只能出現一次，`spec_lint.py` 會擋下。兩份契約各自的範例都會通過，寫的形狀不同也不會有人發現。別的目錄的規則要用到這個端點時，範例寫 `run: <目錄>.<操作>` 引用它，規則留在自己的目錄。
+
+### 檔案的其他欄位
+
+| 欄位 | 在哪裡 | 內容 |
+|---|---|---|
+| `envelope` | 共用層；目錄也可以有自己的 | 回應的外殼，有 `success` 與 `error` 兩個形狀。`$data` 是放 `data` 的位置；`success: $data` 表示整個回應就是輸出 |
+| `base_path` | 共用層；目錄也可以有自己的 | 路徑的前綴 |
+| `status_by_category` | 共用層 | 錯誤分類對到狀態碼，所以錯誤不用逐個寫 |
+| `transport_codes` | 共用層 | 不屬於任何操作的錯誤，例如沒有登入：`{ code, status }` |
+| `unexpected_error` | 共用層 | 沒有預期到的錯誤：`{ code, status }` |
+| `error_messages` | 目錄 | 回應沒有錯誤代碼時，用訊息對回代碼：`{ 代碼: 正規表示式 }` |
+| `shapes` | 目錄 | 重複使用的形狀，用 YAML 的 `&名稱`、`*名稱` 引用 |
 
 ## 6. `spec-profile.yaml`
 
@@ -288,7 +334,44 @@ python -I harness-core/spec_lint.py --repo . --specs specs --manifest law/manife
 
 ## 8. 專案要自己準備的
 
-**執行器**：讀範例、實際操作程式並比對結果的測試程式。這裡沒有附，因為它跟著專案的技術走。最少要做到：
+**執行器**：讀範例、實際操作程式並比對結果的測試程式。
+
+Python 的專案用 [`spec_runner.py`](spec_runner.py)（0.22.0）。讀規格、矩陣與變數、時鐘、路徑、斷言的比對、`http.yaml` 的核對、執行一個範例的流程，都在它裡面。專案只寫「接上的部分」：每個規格目錄一個類別。
+
+| 專案要寫的 | 做什麼 |
+|---|---|
+| `__init__` | 準備乾淨的環境。每個範例會建立一個新的 |
+| `call` | 執行一支 use case，回傳 `success(輸出)` 或 `rejected(錯誤代碼)` |
+| `start_clock` | 讓程式取時間的地方讀範例的時鐘 |
+| `port` | 設定外部系統的替身（規格有 `port` 步驟才要） |
+| `snapshot` | 資料現在的樣子。被拒絕的操作前後要相同 |
+
+有 API 的專案改繼承 `HttpAdapter`，只寫 `send`（送出一個請求）與 `headers_for`（操作者的身分）。端點、路徑參數、外殼、狀態碼、錯誤代碼、回應的形狀，由執行器照 `http.yaml` 核對。
+
+兩種接法的範例在 [`examples/library/acceptance/`](../examples/library/acceptance/)：`direct.py` 直接呼叫程式，`with_api.py` 經過 API。各約四十行。
+
+```
+python harness-core/spec_runner.py --specs specs --adapters tests/acceptance/adapters.py
+```
+
+- 沒有接上的規格目錄是「無法執行」，結束碼 2，不算通過。
+- 用 pytest 的專案，用 `example_cases()` 與 `run_example()`，寫法在檔頭。已知失敗的登記用 [`pytest_gate.py`](pytest_gate.py)。
+- 執行器是律法。接上的部分也是：它寫錯，範例就證明不了什麼。
+
+**執行器檢查不到的**：接上的部分和真的環境不一樣（例如替身的行為和真的外部系統不同、測試用的登入和正式的不同）。
+
+**守護測試要自己走幾步時**（照 fixture 準備資料，再送一個規格沒有寫的請求），用 `spec_runner.Steps`：
+
+```python
+steps = spec_runner.Steps(spec, adapter)
+steps.start()                     # 時鐘從 clock_start 開始，也可以給時間
+steps.use("borrowed_by_ann")      # 執行 fixture；save 的值在 steps.variables
+outcome = steps.execute({"run": "ReturnBook", "as": "bob", "input": {"loanId": "${loan}"}})
+```
+
+**契約工具**：有前端的專案，用 [`contract/`](contract/README.md) 由 `http.yaml` 產生前端的 TypeScript 型別，並檢查前端有沒有跟上。
+
+其他語言還沒有現成的執行器，要自己寫。最少要做到：
 
 - 每個範例是一個測試，名稱是 `<目錄>/<範例名稱>`，做完之後還原資料。
 - 用範例的時鐘，不用現在的時間。
@@ -296,4 +379,47 @@ python -I harness-core/spec_lint.py --repo . --specs specs --manifest law/manife
 - 無法執行、被跳過，或一個範例都找不到，都算未通過。
 - 每個回應都和 `http.yaml` 比對，狀態碼也要核對。
 
-怎麼呼叫程式由專案決定：直接呼叫操作的類別，或經過 API 都可以。做法寫在專案自己的 `specs/README.md`。
+## 9. API 文件（0.27.0）
+
+呼叫 API 的人也是使用者。`apidoc.py` 把規格轉成他們讀得懂的文件，不另外手寫：手寫的文件是多一份要對照的東西。
+
+```bash
+# 1. 執行範例時錄下真的送出的請求與收到的回應
+HARNESS_APIDOC_RECORD=out/recorded.json python harness-core/spec_runner.py --specs specs --adapters tests/acceptance/adapters.py
+# 2. 產生 openapi.json 與網頁（index.html，每個規格目錄一頁）
+python harness-core/apidoc.py --repo . --out out/api --recorded out/recorded.json --title "某某 API"
+```
+
+每個端點寫的東西，與它從哪裡來：
+
+| 內容 | 來源 |
+|---|---|
+| 方法與路徑、成功的狀態碼與資料的欄位 | `http.yaml` |
+| 做什麼、誰可以呼叫、輸入的欄位、會回哪些錯誤與什麼時候回 | `usecases.yaml` 的 `summary`、`actor`、`input`、`guards`、`rules` |
+| 錯誤的狀態碼 | `http-common.yaml` 的 `status_by_category`、`transport_codes` |
+| 列舉的值 | `model.yaml` |
+| 例子、錯誤訊息的文字、路徑以外的輸入放在查詢還是內容 | 錄下來的請求與回應 |
+
+- **錄下來的不是律法。** 它只是把範例執行時發生的事寫下來。每個「目錄、操作、結果」留一筆，範例的 `when` 優先；只留通過契約核對的；登入用的標頭只留名稱；回應太大或是檔案時不留內容。
+- 沒有給 `--recorded`、或某一種結果沒有錄到時，文件照樣產生，缺的地方用紅字寫明。**哪一種錯誤沒有範例，從這裡看得出來。**
+- 用 pytest 執行範例的專案，一樣設環境變數：錄製在 `spec_runner.py` 裡，結束時寫出檔案。
+
+**還沒有規格的路由**寫在一個登記裡（一行一個「方法 路徑」），用 `--unspecified` 給它，文件最後會列出來，只有方法與路徑。這個登記建議列為 `baseline`：只能減少。
+
+**程式的路由和規格對不對得上**：`--routes <檔案>`（同樣的寫法），或在專案的測試裡呼叫 `apidoc.check_routes(路由, apidoc.Specs(repo), 登記)`。它檢查：
+
+| 不通過的情況 | 意思 |
+|---|---|
+| 程式有這條路由，規格沒有、登記也沒有 | 新的路由要有規格 |
+| 登記裡的路由已經有規格，或程式已經沒有 | 要從登記刪掉 |
+| 規格寫了端點，程式沒有 | 規格或程式有一邊錯了 |
+
+路徑參數的名稱與結尾的 `/` 不算。怎麼列出程式的路由是專案的事（例如從框架的路由表）。
+
+`--check` 只檢查、不寫檔案。產生的文件裡出現看起來是登入憑證的字串或內部的位址時，不通過。
+
+**守不到的**：
+
+- 錄到的例子取自範例，範例的資料要是合成的。上面那項檢查只認得兩種樣式。
+- 輸入放在哪裡是照錄到的請求看的，沒有寫在規格裡，所以沒有東西保證它不變。
+- 規格寫的欄位只在範例走到的回應上核對過，文件不會標出哪些欄位沒有被範例走到。

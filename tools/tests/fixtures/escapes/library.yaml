@@ -1,0 +1,48 @@
+# 虛構的圖書館系統。只用來測試漏網紀錄的格式，不是真實的事件。
+escapes:
+- id: E-01
+  found: '2026-11-18'
+  what: 已經停權的讀者還借得到書
+  found_by: 館員在櫃台發現
+  why_missed: 規格只寫了逾期的讀者，沒有寫停權的讀者
+  fix: D-003
+  responses:
+  - kind: law
+    what: 補上規則與被拒絕的範例
+    status: done
+    decision: D-003
+  - kind: check
+    what: 每一種讀者狀態都要有借書的範例
+    status: done
+    decision: D-004
+- id: E-02
+  found: '2026-11-20'
+  what: 還書之後，書目頁仍然顯示「借出中」
+  found_by: 讀者回報
+  why_missed: 範例只執行到還書，沒有再查一次書目
+  fix: 還書之後重新計算可借的數量
+  responses:
+  - kind: check
+    what: 還書的範例最後要查一次書目
+    status: done
+    decision: D-005
+  - kind: law
+    what: 「可借的數量」只由館藏負責計算
+    status: open
+- id: E-03
+  found: '2026-12-01'
+  what: 到期通知寄了兩次
+  found_by: 讀者回報
+  why_missed: 還沒查
+- id: E-04
+  found: '2026-12-05'
+  what: 說明書的截圖是舊的畫面
+  found_by: 負責人看說明書時發現
+  why_missed: 沒有檢查比對截圖與畫面
+  fix: 重新截圖
+  responses:
+  - kind: not_checked
+    what: 截圖的內容不用機器比對
+    status: done
+    decision: D-006
+    watched_by: 負責人

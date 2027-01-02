@@ -82,21 +82,29 @@ class SignCase(base_tests.RepoCase):
         super().setUp()
         self.keys = base_tests.temporary_directory()
         self.remote = base_tests.temporary_directory()
+        self.owner_key = os.path.join(self.keys.name, "owner")
+        # 共同的準備只做一次，之後每個測試拿一份複本（見 test_law_check.prepared）
+        self.base, self.head = base_tests.prepared(
+            "sign", {"repo": self.repo, "keys": self.keys.name, "remote": self.remote.name}, self.prepare_request)
+        self.git("remote", "set-url", "origin", self.remote.name)      # 複本記著的是準備時那個遠端的位置
+
+    def prepare_request(self):
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", self.remote.name], check=True)
-        self.owner_key = self.new_key("owner")
+        self.new_key("owner")
         self.git("remote", "add", "origin", self.remote.name)
         self.git("checkout", "-q", "main")
         self.write({"law/manifest.txt": base_tests.ApprovalTest.SIGNED_MANIFEST,
                     "law/allowed_signers": self.allowed_line("owner", self.owner_key)})
-        self.base = self.commit("base that requires signed approval")
+        base = self.commit("base that requires signed approval")
         self.git("push", "-q", "origin", "main")
         self.git("checkout", "-q", "-B", "fix-rule")
         path, content = base_tests.record()
         self.write({"rules/Rule.java": "class Rule { boolean strict = false; }\n", path: content,
                     "docs/guide.md": "".join("第 %d 行說明\n" % n for n in range(1, 41))})
-        self.head = self.commit("amend")
+        head = self.commit("amend")
         self.git("push", "-q", "origin", "fix-rule", "HEAD:" + self.REQUEST_REF)
         self.git("checkout", "-q", "main")
+        return base, head
 
     def tearDown(self):
         self.remote.cleanup()

@@ -74,6 +74,7 @@ class Manifest:
     def __init__(self, text):
         self.rules = []                 # (樣式, regex, 類別)，依出現順序
         self.decision_log = None
+        self.decision_dir = None        # 一筆裁決一個檔案的目錄（D-<編號>.md）；None 代表裁決只在決策紀錄裡
         self.amendments_dir = None
         self.allowed_with_amendment = []
         self.approval_schemes = []      # 接受哪些簽章方案；空的代表不要求核准簽章
@@ -91,6 +92,8 @@ class Manifest:
             key, value = parts
             if key == "@decision-log":
                 self.decision_log = value
+            elif key == "@decision-dir":
+                self.decision_dir = value if value.endswith("/") else value + "/"
             elif key == "@amendments":
                 self.amendments_dir = value if value.endswith("/") else value + "/"
             elif key == "@allowed-with-amendment":
@@ -119,6 +122,8 @@ class Manifest:
             raise NotEvaluated("清冊沒有列出任何律法路徑")
         if not self.amendments_dir:
             raise NotEvaluated("清冊沒有 @amendments 指示")
+        if self.decision_dir and not self.decision_log:
+            raise NotEvaluated("清冊有 @decision-dir，卻沒有 @decision-log 指出原本的決策紀錄")
         if self.build_ruling and not self.decision_log:
             raise NotEvaluated("清冊有 @build-ruling，卻沒有 @decision-log 指出決策紀錄")
         for scheme in self.approval_schemes:
@@ -235,16 +240,114 @@ def decision_status(log_text, decision):
     return status.group(1).strip() if status else ""
 
 
-def judge_build_ruling(repo, base, start, head, decision_log_path):
+RULING_FILE = re.compile(r"^D-\d+\.md$")
+
+
+def ruling_sources(repo, commit, manifest):
+    """裁決寫在哪些檔案：[(路徑, 內容)]。決策紀錄在前，接著是裁決目錄裡的檔案（一筆裁決一個 D-<編號>.md）。
+
+    有了裁決的目錄之後，決策紀錄不再加新的裁決（凍結），舊的照樣有效，所以兩邊都讀。
+    """
+    sources = []
+    log = show(repo, commit, manifest.decision_log) if manifest.decision_log else None
+    if log is not None:
+        sources.append((manifest.decision_log, log))
+    if manifest.decision_dir:
+        listed = git(repo, "ls-tree", "--name-only", "-z", commit, manifest.decision_dir, check=False)
+        names = sorted(name for name in listed.stdout.decode("utf-8", "replace").split("\0")
+                       if RULING_FILE.match(name[len(manifest.decision_dir):])) if listed.returncode == 0 else []
+        if names:
+            feed = "".join("%s:%s\n" % (commit, name) for name in names).encode("utf-8")
+            done = subprocess.run(["git", "-C", repo, "cat-file", "--batch"], input=feed, capture_output=True)
+            if done.returncode != 0:
+                raise NotEvaluated("git cat-file 失敗：%s" % done.stderr.decode("utf-8", "replace").strip())
+            data, at = done.stdout, 0
+            for name in names:
+                end = data.index(b"\n", at)
+                size = int(data[at:end].split()[-1])
+                sources.append((name, data[end + 1:end + 1 + size].decode("utf-8", "replace")))
+                at = end + 1 + size + 1
+    return sources
+
+
+def ruling_entries(sources):
+    """[(編號, 標題, 路徑)]。每個檔案各自認最高層的裁決標題。"""
+    return [(number, title, path) for path, text in sources for number, title in ruling_titles(text)]
+
+
+def status_in(sources, decision):
+    """某個裁決的狀態，看它所在的檔案。找不到回傳 None。"""
+    for path, text in sources:
+        if any(number == decision for number, _ in ruling_titles(text)):
+            return decision_status(text, decision)
+    for _, text in sources:
+        status = decision_status(text, decision)
+        if status is not None:
+            return status
+    return None
+
+
+def describe_rulings(manifest):
+    return manifest.decision_log + ("、%s" % manifest.decision_dir if manifest.decision_dir else "")
+
+
+def ruling_titles(log_text):
+    """決策紀錄裡的裁決：[(編號, 標題)]。只認最高層的裁決標題，內文裡提到編號的小標題不算。"""
+    found = re.findall(r"(?m)^(#+)[ \t]*(D-\d+)\b[ \t]*(.*?)[ \t\r]*$", log_text or "")
+    top = min((len(marks) for marks, _, _ in found), default=0)
+    return [(number, title) for marks, number, title in found if len(marks) == top]
+
+
+def judge_ruling_numbers(repo, base, start, head, manifest):
+    """這次的修改有沒有讓一個裁決編號代表兩個決定。回傳檢查項目清單。
+
+    同一個編號出現兩次：兩條分支各自取了同一個號碼，合併時兩段都留下來。base 上早就重複的不算這次的問題。
+    編號已經在 base 用掉：分支取號之後，別人的裁決先合併了。同標題代表是同一個裁決，不算。
+    清冊有 @decision-dir 時再看兩件事：新的裁決不可以加進決策紀錄（已經凍結）；目錄裡每個檔案只有一筆裁決，
+    編號和檔名相同。這樣兩張修法各加各的檔案，不會改到同一個地方。
+    """
+    at_head = ruling_entries(ruling_sources(repo, head, manifest))
+    on_base = ruling_entries(ruling_sources(repo, base, manifest))
+    before = {number for number, _, _ in ruling_entries(ruling_sources(repo, start, manifest))}
+    log = [number for number, _, _ in at_head]
+    base_numbers = [number for number, _, _ in on_base]
+    base_titles = {(number, title) for number, title, _ in on_base}
+    repeated = sorted({n for n in log if log.count(n) > max(1, base_numbers.count(n))})
+    where = ["%s（%s）" % (n, "、".join(path for number, _, path in at_head if number == n)) for n in repeated]
+    checks = [("裁決編號沒有重複", not repeated, "出現兩次以上：%s" % "；".join(where))]
+    titles = dict((number, title) for number, title, _ in on_base)
+    taken = ["%s（%s）" % (number, titles[number]) for number, title, _ in at_head
+             if number not in before and number in base_numbers and (number, title) not in base_titles]
+    checks.append(("新增的裁決編號還沒有人用", not taken, "合併目標已經有：%s。改用下一個編號" % "、".join(taken)))
+    if manifest.decision_dir:
+        in_log = [number for number, _, path in at_head if path == manifest.decision_log and number not in before]
+        checks.append(("新的裁決寫在裁決的目錄", not in_log, "；".join(
+            "%s 加在 %s（已經凍結）。請改寫成 %s%s.md" % (number, manifest.decision_log, manifest.decision_dir, number)
+            for number in in_log)))
+        wrong = []
+        for path, text in ruling_sources(repo, head, manifest):
+            if path == manifest.decision_log:
+                continue
+            found = [number for number, _ in ruling_titles(text)]
+            stem = path[len(manifest.decision_dir):-len(".md")]
+            if found != [stem]:
+                wrong.append("%s 裡面寫的是 %s" % (path, "、".join(found) or "沒有裁決"))
+        checks.append(("裁決的檔名與編號一致", not wrong, "；".join(wrong)))
+    return checks
+
+
+def judge_build_ruling(repo, base, start, head, manifest):
     """建構 PR 依據的裁決。回傳 (檢查項目清單, 提醒清單)；提醒是 (標題, 內容)。
 
     宣告寫在提交訊息：標題裡的 D-<編號> 都算；沒有裁決可指時，訊息裡寫一行「Ruling: none — 理由」。
     以 PR 為單位：範圍內所有非 merge 提交的宣告合起來看。
     決策紀錄讀 base 上的版本：修法還沒合併時，它新增的裁決不在 base，依據它的建構就過不了。
     """
-    log_text = show(repo, base, decision_log_path)
-    if log_text is None:
+    decision_log_path = describe_rulings(manifest)
+    sources = ruling_sources(repo, base, manifest)
+    if not sources:
         raise NotEvaluated("base（%s）上沒有 %s" % (base[:12], decision_log_path))
+    log_text = "\n".join(text for _, text in sources)
     # 只有長得像本專案裁決編號的才算宣告：位數要與決策紀錄裡的編號相同。
     # 標題裡常有別的代號（例如批次「D-1」），位數不同就不是裁決。
     widths = {len(known) for known in re.findall(r"(?m)^#+[ \t]*(D-\d+)\b", log_text)}
@@ -272,7 +375,7 @@ def judge_build_ruling(repo, base, start, head, decision_log_path):
 
     not_in_effect = []
     for decision in decisions:
-        status = decision_status(log_text, decision)
+        status = status_in(sources, decision)
         if status is None:
             not_in_effect.append("%s 不在 base 的 %s（依據的修法還沒合併？）" % (decision, decision_log_path))
         elif status == "":
@@ -300,6 +403,21 @@ def line_counts(repo, start, head, path):
     if added == "-" or deleted == "-":
         return None
     return (int(added), int(deleted))
+
+
+REGISTER_PART = re.compile(r"^(.+)\.d/(D-\d+)\.txt$")
+
+
+def register_part(manifest, path):
+    """登記檔分開之後的一份：<登記檔>.d/D-<編號>.txt，類別是 baseline（0.26.0）。回傳裁決編號，不是就回傳 None。"""
+    match = REGISTER_PART.match(path)
+    return match.group(2) if match and manifest.classify(path) == "baseline" else None
+
+
+def register_folder(manifest, path):
+    """舊的登記檔旁邊那個目錄；專案沒有把目錄列進清冊（還沒有分開）時回傳 None。"""
+    stem = os.path.splitext(path)[0]
+    return stem + ".d/" if manifest.classify(stem + ".d/D-000.txt") == "baseline" else None
 
 
 def blob(repo, commit, path):
@@ -411,6 +529,8 @@ def amendment_content(repo, manifest, base, commit):
         counts = line_counts(repo, start, commit, path)
         if law_class == "baseline" and status == "M" and counts is not None and counts[0] == 0:
             continue
+        if law_class == "baseline" and status == "D" and register_part(manifest, path):
+            continue
         law_paths.append(path)
     if len(records) == 1 and carries_build(repo, commit, records[0])[0]:
         law_paths += program
@@ -445,6 +565,42 @@ def reviewed_commit_problem(repo, manifest, base, head, reviewed, digest, record
     if records != [record_path] or amendment_digest(repo, reviewed, record_path, law_paths) != digest:
         return "reviewed_commit %s 的內容不是簽章簽的那一份" % reviewed[:12]
     return None
+
+
+def merged_side(repo, manifest, base, head, record_path, signed_paths):
+    """合併之後的檢查用：head 是把修法合併進 base 的 merge commit 時，找出合併進來的那一邊。
+
+    兩張修法改到同一個檔案的不同位置、其中一張先合併時，後合併的那一張在合併後的內容
+    會和簽章時不同（多了先合併那一張的修改），內容雜湊也就不同。這不是有人在簽章之後改過律法。
+    這裡只認一種情形：head 的第一個上游就是 base、只有兩個上游、合併進來那一邊相對於 base
+    恰好新增同一筆修法紀錄，而且 head 的整個內容就是 git 自動合併兩邊的結果（沒有人在合併時
+    另外改東西，也沒有手動解過衝突）。
+
+    回傳 None（不是這種情形，照原本的判法），或 (合併進來那一邊的內容雜湊, 和簽章時不同的檔案, 說明)；
+    說明是 None 表示可以改用那個雜湊核對簽章，否則是不能放行的原因。
+    """
+    parents = git(repo, "rev-list", "--parents", "-n", "1", head).stdout.decode().split()[1:]
+    base_sha = git(repo, "rev-parse", base).stdout.decode().strip()
+    if len(parents) != 2 or parents[0] != base_sha:
+        return None
+    side = parents[1]
+    records, law_paths = amendment_content(repo, manifest, base, side)
+    if records != [record_path]:
+        return None
+    digest = amendment_digest(repo, side, record_path, law_paths)
+    differing = sorted(path for path in set(signed_paths) | set(law_paths)
+                       if blob(repo, head, path) != blob(repo, side, path)
+                       or (blob(repo, head, path) is not None and file_mode(repo, head, path) != file_mode(repo, side, path)))
+    if not differing:
+        return None
+    merged = git(repo, "merge-tree", "--write-tree", parents[0], side, check=False)
+    lines = merged.stdout.decode("utf-8", "replace").split()
+    tree = git(repo, "rev-parse", head + "^{tree}").stdout.decode().strip()
+    if merged.returncode not in (0, 1) or not lines:
+        return digest, differing, "這裡的 git 不能算出自動合併的結果（要 2.38 以上），無法確認合併時有沒有人改過"
+    if merged.returncode != 0 or lines[0] != tree:
+        return digest, differing, "合併的結果和自動合併不同（合併時有人另外改過，或手動解過衝突）"
+    return digest, differing, None
 
 
 def check_approvals(repo, base, head, manifest, record_id, digest, approval_paths, record_path=None):
@@ -515,8 +671,12 @@ def evaluate_details(repo, base, head, manifest_path=DEFAULT_MANIFEST_PATH):
     alongside = []          # 非律法、但允許和修法放在一起
     program = []            # 非律法的其他修改
     modified_specs = []     # 修改到的既有規格檔（D-184：夾帶建構的前提）
+    log_changed = False     # 有沒有動到決策紀錄
+    registers = []          # 新增了登記的登記檔 (狀態, 路徑)
 
     for status, path in changed_files(repo, start, head):
+        log_changed = (log_changed or path == manifest.decision_log
+                       or bool(manifest.decision_dir and path.startswith(manifest.decision_dir)))
         if path.startswith(manifest.amendments_dir) and path.endswith(APPROVAL_SUFFIX):
             approvals.append((status, path))
             continue
@@ -531,6 +691,11 @@ def evaluate_details(repo, base, head, manifest_path=DEFAULT_MANIFEST_PATH):
         if law_class == "baseline" and status == "M" and counts is not None and counts[0] == 0:
             exempt.append(path)
             continue
+        if law_class == "baseline" and status == "D" and register_part(manifest, path):
+            exempt.append(path)         # 裡面的登記都清掉了，整個檔案刪除
+            continue
+        if law_class == "baseline" and status in ("A", "M"):
+            registers.append((status, path))
         if law_class == "spec" and status == "M":
             modified_specs.append(path)
         note = ""
@@ -546,6 +711,10 @@ def evaluate_details(repo, base, head, manifest_path=DEFAULT_MANIFEST_PATH):
     coverage_checks, reminders = [], []
     if manifest.coverage:
         coverage_checks, reminders = judge_coverage(repo, base, start, head_sha, manifest.coverage)
+    # 決策紀錄不一定列為律法，所以建構 PR 也檢查
+    common_checks = list(coverage_checks)
+    if log_changed:
+        common_checks += judge_ruling_numbers(repo, base, start, head_sha, manifest)
     if reminders:
         report.append("未立法範圍的修改（提醒：這些範圍沒有可執行的律法，閘門只擋得住測試寫到的部分）：")
         for label, path in reminders:
@@ -558,10 +727,10 @@ def evaluate_details(repo, base, head, manifest_path=DEFAULT_MANIFEST_PATH):
 
     if not needs_amendment and not records and not approvals:
         report.append("分類：建構 PR（沒有需要修法紀錄的律法修改）")
-        build_checks, notices = list(coverage_checks), []
+        build_checks, notices = list(common_checks), []
         if manifest.build_ruling and program:
             # 只改文件、只縮短基線的 PR 沒有程式修改，不需要宣告
-            ruling_checks, notices = judge_build_ruling(repo, base, start, head_sha, manifest.decision_log)
+            ruling_checks, notices = judge_build_ruling(repo, base, start, head_sha, manifest)
             build_checks += ruling_checks
         if notices:
             report.append("沒有對應裁決的建構（提醒：這些修改沒有裁決可以對照，合併前請確認）：")
@@ -582,7 +751,7 @@ def evaluate_details(repo, base, head, manifest_path=DEFAULT_MANIFEST_PATH):
         for path, law_class, note in needs_amendment:
             report.append("  - [%s] %s%s" % (law_class, path, "　← " + note if note else ""))
 
-    checks = list(coverage_checks)     # (名稱, 是否成立, 說明)
+    checks = list(common_checks)     # (名稱, 是否成立, 說明)
 
     added_records = [p for s, p in records if s == "A"]
     changed_records += [p for st, p in approvals if st != "A"]
@@ -604,6 +773,24 @@ def evaluate_details(repo, base, head, manifest_path=DEFAULT_MANIFEST_PATH):
                 record = parsed
             else:
                 checks.append(("修法紀錄是 JSON 物件", False, "實際是 %s" % type(parsed).__name__))
+
+    if registers and not added_records:
+        checks.append(("登記只能刪", False,
+                       "、".join("%s：建構不能新增登記" % path for _, path in registers)))
+    this_ruling = record.get("decision") if record is not None else None
+    if not (isinstance(this_ruling, str) and re.match(r"^D-\d+$", this_ruling)):
+        this_ruling = None
+    frozen = [(path, register_folder(manifest, path)) for status, path in registers
+              if status == "M" and not register_part(manifest, path)]
+    frozen = [(path, folder) for path, folder in frozen if folder]
+    if frozen:
+        checks.append(("新的登記寫在登記的目錄", False, "；".join(
+            "%s 已經凍結，只能刪。請寫在 %s%s.txt" % (path, folder, this_ruling or "D-<編號>") for path, folder in frozen)))
+    misnamed = [path for status, path in registers
+                if status == "A" and this_ruling and register_part(manifest, path) not in (None, this_ruling)]
+    if misnamed:
+        checks.append(("登記檔的檔名是這次的裁決", False,
+                       "、".join(misnamed) + "：這次的裁決是 %s" % this_ruling))
 
     if record is not None:
         path = added_records[0]
@@ -629,9 +816,9 @@ def evaluate_details(repo, base, head, manifest_path=DEFAULT_MANIFEST_PATH):
         elif not manifest.decision_log:
             checks.append(("紀錄指向的裁決存在", False, "清冊沒有 @decision-log 指示"))
         else:
-            log = show(repo, head, manifest.decision_log) or ""
-            exists = re.search(r"(?m)^#+\s*%s\b" % re.escape(decision), log) is not None
-            checks.append(("紀錄指向的裁決存在", exists, "%s 在 %s" % (decision, manifest.decision_log)))
+            exists = any(re.search(r"(?m)^#+\s*%s\b" % re.escape(decision), text) is not None
+                         for _, text in ruling_sources(repo, head, manifest))
+            checks.append(("紀錄指向的裁決存在", exists, "%s 在 %s" % (decision, describe_rulings(manifest))))
 
     declared, build_reason = (carries_build(repo, head, added_records[0]) if one_record and record is not None
                               else (False, None))
@@ -676,6 +863,24 @@ def evaluate_details(repo, base, head, manifest_path=DEFAULT_MANIFEST_PATH):
         mine = [p for p in added_approvals if p not in stray]
         valid, problems = check_approvals(repo, base, head_sha, manifest, record_id, digest, mine,
                                           added_records[0])
+        merged_note = []
+        if mine and len(valid) < manifest.approvals_required:
+            # 合併之後、別的修改先合併：簽章的內容原封不動地合併進來時，用合併進來那一邊的雜湊核對
+            side = merged_side(repo, manifest, base, head_sha, added_records[0], signed)
+            if side is not None:
+                side_digest, differing, reason = side
+                if reason is None:
+                    side_valid, side_problems = check_approvals(repo, base, head_sha, manifest, record_id,
+                                                                side_digest, mine, added_records[0])
+                    if len(side_valid) >= manifest.approvals_required:
+                        valid, problems = side_valid, side_problems
+                        merged_note = ["合併之後有 %d 個檔案和簽章時不同，原因是目標分支先合併了別的修改；"
+                                       "簽章的內容原封不動地合併進來，合併的結果和自動合併相同：" % len(differing)]
+                        merged_note += ["  - %s" % path for path in differing]
+                        merged_note.append("簽章時的內容雜湊：%s" % side_digest)
+                else:
+                    problems = problems + ["合併之後有 %d 個檔案和簽章時不同（%s），而且%s"
+                                           % (len(differing), "、".join(differing), reason)]
         detail = "有效 %d 個" % len(valid)
         if problems:
             detail += "；" + "；".join(problems)
@@ -685,6 +890,7 @@ def evaluate_details(repo, base, head, manifest_path=DEFAULT_MANIFEST_PATH):
                        len(valid) >= manifest.approvals_required, detail))
         if valid:
             report.append("核准者：" + "、".join("%s（%s）" % (signer, scheme) for scheme, signer in sorted(valid)))
+        report.extend(merged_note)
     if digest is not None:
         report.append("內容雜湊：%s" % digest)
 

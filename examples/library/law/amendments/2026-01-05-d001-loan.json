@@ -1,0 +1,17 @@
+{
+  "id": "2026-01-05-d001-loan",
+  "decision": "D-001",
+  "reason": "借書與還書還沒有規格。寫下誰能借、誰能還，以及一本書同時只能借給一個人。",
+  "drafted_by": "claude-code",
+  "paths": [
+    "law/decision-log.md",
+    "law/manifest.txt",
+    "specs/forbidden-vocabulary.txt",
+    "specs/http-common.yaml",
+    "specs/loan/examples.yaml",
+    "specs/loan/http.yaml",
+    "specs/loan/model.yaml",
+    "specs/loan/usecases.yaml",
+    "specs/spec-profile.yaml"
+  ]
+}

@@ -1,0 +1,9 @@
+id: R-xx                          # 改成專案裡的下一個編號，目錄的名稱也要相同
+title: 下層不 import 路由；路由不互相 import
+sources: [<這次修法的裁決>]       # 例如 [D-070]；來自原則時加上 P-xx
+why: 服務或工具 import 路由，層次就反過來了；路由互相 import，改一個路由會牽動另一個。現在的違規都是為了用登入檢查的函式。
+fix: 把共用的函式（例如登入與權限的檢查）搬到 app/utils 或服務，兩邊都從那裡 import。
+files: ["app/routes/**/*.py", "app/services/**/*.py", "app/utils/**/*.py", "app/models/**/*.py", "app/extensions/**/*.py"]   # 改成專案的目錄；samples/ 底下的路徑要跟著改
+check:
+  kind: pattern
+  forbid: '^\s*(from|import)\s+app\.routes\b'

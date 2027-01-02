@@ -1,0 +1,9 @@
+id: R-xx                          # 改成專案裡的下一個編號，目錄的名稱也要相同
+title: 元件不直接用 HttpClient
+sources: [<這次修法的裁決>]       # 例如 [D-070]；來自原則時加上 P-xx
+why: 請求的網址、錯誤處理與資料的轉換要集中在服務。元件自己送請求，後端的 API 改了就要到每個元件找。
+fix: 把請求搬到 *.service.ts，元件注入那個服務。
+files: ["src/app/**/*.component.ts"]   # 改成專案的目錄；samples/ 底下的路徑要跟著改
+check:
+  kind: pattern
+  forbid: '\bHttpClient\b'

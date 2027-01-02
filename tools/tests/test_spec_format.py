@@ -28,8 +28,8 @@ BROKEN = [
     ("decided 沒有出處", MODEL, "text: 一本書同時最多一筆 BORROWED 的借閱, status: decided, source: [{ decision: D-001 }]",
      "text: 一本書同時最多一筆 BORROWED 的借閱, status: decided", 1, "source"),
     ("裁決不存在", MODEL, "BORROWED 的借閱, status: decided, source: [{ decision: D-001", "BORROWED 的借閱, status: decided, source: [{ decision: D-999", 1, "D-999"),
-    # 說明寫明的限制：沒有 id 的項目不核對出處。這一項變成 1 時，把說明一起改掉
-    ("屬性的出處不核對", MODEL, "decision: D-001", "decision: D-999", 0, "通過"),
+    ("屬性的裁決不存在", MODEL, "decision: D-001", "decision: D-999", 1, "attributes[bookId]"),
+    ("屬性不寫出處", MODEL, "initial: BORROWED, status: decided, source: [{ decision: D-001 }]", "initial: BORROWED", 0, "通過"),
     ("proposed 沒有題號", MODEL, "text: 一本書同時最多一筆 BORROWED 的借閱, status: decided", "text: x, status: proposed", 1, "question"),
     ("錯誤代碼沒有定義", USECASES, "code: NOT_BORROWER, no_change", "code: NOBODY, no_change", 1, "NOBODY"),
     ("錯誤分類不在設定檔", USECASES, "category: not_found", "category: missing", 1, "category 必須是"),

@@ -1,0 +1,4 @@
+<button type="button" class="btn btn-primary" (click)="open(item)">開啟</button>
+<a [routerLink]="['/items', item.id]" (click)="remember(item)">{{ item.name }}</a>
+<app-confirm (click)="noop()" (confirmed)="remove(item)"></app-confirm>
+<div class="note" title="a > b">只是文字，不能按</div>

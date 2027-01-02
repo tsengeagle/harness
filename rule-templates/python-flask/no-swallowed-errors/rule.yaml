@@ -1,0 +1,9 @@
+id: R-xx                          # 改成專案裡的下一個編號，目錄的名稱也要相同
+title: 不可以吞掉全部的錯誤
+sources: [<這次修法的裁決>]       # 例如 [D-070]；來自原則時加上 P-xx
+why: 接住全部的錯誤（except、except Exception）之後只有 pass，出錯的時候沒有任何紀錄，事後查不到發生過什麼。只接住預期的那一種錯誤再 pass 不在這條規則裡。
+fix: 至少記一筆（只記錯誤的種類，原文可能有位址或帳號），或改成只接住預期的那一種錯誤。
+files: ["app/**/*.py"]   # 改成專案的目錄；samples/ 底下的路徑要跟著改
+check:
+  kind: command
+  run: [python, check.py]

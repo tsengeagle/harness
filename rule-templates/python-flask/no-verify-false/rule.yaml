@@ -1,0 +1,9 @@
+id: R-xx                          # 改成專案裡的下一個編號，目錄的名稱也要相同
+title: 不關閉憑證驗證
+sources: [<這次修法的裁決>]       # 例如 [D-070]；來自原則時加上 P-xx
+why: verify=False 之後，連到假冒的主機也不會發現，帳號與 token 會送給對方。
+fix: 拿掉 verify=False；內部的憑證用 verify=<憑證檔的路徑>。
+files: ["app/**/*.py"]   # 改成專案的目錄；samples/ 底下的路徑要跟著改
+check:
+  kind: pattern
+  forbid: 'verify\s*=\s*False'
